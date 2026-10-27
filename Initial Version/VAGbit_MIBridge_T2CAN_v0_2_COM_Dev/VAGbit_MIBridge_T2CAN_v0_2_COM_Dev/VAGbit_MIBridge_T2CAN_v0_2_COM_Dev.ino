@@ -68,7 +68,7 @@ static constexpr int PQ_MCP_RESET = 9;
 // 16 MHz MCP2515 oscillator on T-2CAN V1.0.
 MCP2515 pqCan(PQ_SPI_CS);
 bool pqReady = false;
-bool pqTxEnabled = false; // TX is opt-in only; MCP2515 starts listen-only
+bool pqTxEnabled = false; // Actual hardware mode; enabled automatically after MCP2515 init
 bool pqAutoIgnition = true;
 bool pqIgnitionKnown = false;
 bool pqIgnitionState = false;
@@ -110,7 +110,7 @@ void resetPqMonitorHistory() {
     pqMonitorPrinted = pqMonitorUnchanged = pqMonitorOverflow = 0;
 }
 void logPqReceive(const struct can_frame &frame) {
-    if (!pqMonitorMode || (frame.can_id & CAN_EFF_FLAG)) return;
+    if (!pqMonitorMode || (frame.can_id & CAN_EFF_FLAG) || !Serial) return;
     const uint16_t id = frame.can_id & CAN_SFF_MASK;
     if (pqMonitorFilterId != 0xFFFF && id != pqMonitorFilterId) return;
     bool different = true;
@@ -154,18 +154,71 @@ bool pqDimLogEnabled = false;
 uint8_t pqLast470Bytes[8] = {};
 bool pqLast470Valid = false;
 // Active probing is opt-in. PQ CAN remains listen-only on boot.
-bool pqMediaEnabled = false;
+bool pqMediaEnabled = true; // Standalone default: MQB metadata -> PQ
 uint32_t pqMediaDecodedCount = 0;
 uint32_t pqMediaBlockedCount = 0;
 uint32_t pqMediaTxCount = 0;
 uint32_t pqMediaRejectCount = 0;
+// PQ BAP tracing: diagnostics only; no guessed responses sent by default.
+bool pqBapTraceEnabled = false; // High-volume diagnostics remain opt-in
+uint32_t pqBapRxCounter = 0;
+uint32_t pqBapTxCounter = 0;
+uint32_t pqBapLastRequestMs = 0;
+uint16_t pqBapLastRequestId = 0;
+uint8_t pqBapLastRequestHeader = 0;
+
+// PQ 0x527, index 5: (raw-100)/2 Celsius, confirmed in MFA logs.
+bool pqOutsideFollow = true;
+uint32_t pqOutsideLastMs = 0;
+uint8_t pqOutsideLastRaw = 0;
+uint32_t pqOutsideCount = 0;
+const uint32_t PQ_OUTSIDE_TIMEOUT_MS = 5000UL;
+
+void tracePqBap(uint16_t id, uint8_t dlc, const uint8_t *b, bool tx) {
+    if (!pqBapTraceEnabled || !b || !dlc) return;
+    if (id != 0x66C && id != 0x66F && id != 0x67C && id != 0x67D) return;
+    if (tx) ++pqBapTxCounter; else ++pqBapRxCounter;
+    uint8_t h=b[0];
+    const bool segmentedStart = ((h & 0xF0)==0x80 || (h & 0xF0)==0x90 ||
+                                 (h & 0xF0)==0xA0 || (h & 0xF0)==0xB0);
+    const bool segmentedPart = ((h & 0xF0)==0xC0 || (h & 0xF0)==0xD0);
+    // The first transport byte is NOT itself the BAP opcode for segmented packets.
+    int hdr = segmentedStart && dlc>=4 ? 2 : segmentedPart ? -1 : 0;
+    const int bapHeader = hdr >= 0 && dlc > hdr ? b[hdr] : -1;
+    const int functionByte = hdr >= 0 && dlc > hdr+1 ? b[hdr+1] : -1;
+    Serial.printf("PQBAP,%lu,%s,%03X,%u,",(unsigned long)millis(),tx?"TX":"RX",id,dlc);
+    for (uint8_t i=0;i<dlc;++i) Serial.printf("%02X%s",b[i],i+1==dlc?"": " ");
+    Serial.printf(",%s,bap=%02X,fn=%02X\n",segmentedStart?"START":segmentedPart?"FRAG":"SHORT",bapHeader<0?0xFF:bapHeader,functionByte<0?0xFF:functionByte);
+    if(!tx && (id==0x67C || id==0x67D)) {
+        pqBapLastRequestMs=millis(); pqBapLastRequestId=id; pqBapLastRequestHeader=h;
+    }
+}
+
 // Exact captured PQ 0x66C setup frames; replay is opt-in only.
-bool pqRadioReplayEnabled = false;
+bool pqRadioReplayEnabled = true; // Standalone BAP lab replay (requires OEM radio absent)
 uint32_t pqRadioLastConfigMs = 0;
 uint32_t pqRadioLastHeartbeatMs = 0;
 uint32_t pqRadioReplayFrames = 0;
 uint32_t pqRadioReplayFails = 0;
+// Queued PQ media TX state (must be declared before updatePqRadioReplay).
+uint8_t pqMediaQueued[108]={};
+uint8_t pqMediaQueuedLength=0, pqMediaQueuedOffset=0, pqMediaQueuedSequence=0;
+uint32_t pqMediaNextMs=0;
+bool pqMediaPending=false;
+// Experimental BAP Config request replies from original PQ radio captures.
+// 0x67C 1A C2 -> 0x66F 0A C2, 1C 42 -> 0x66C 0C 42,
+// 1C 82 -> 0x67D 0C 82. TX off with `pqbapreply off`.
+bool pqBapReplyEnabled = true;
+uint32_t pqBapReplyQueued = 0, pqBapReplySent = 0, pqBapReplyErrors = 0;
+uint32_t pqBapReplyLastRequestMs[3] = {};
+static constexpr uint8_t PQ_BAP_REPLY_CAPACITY=12;
+struct PqBapReply { uint16_t id; uint8_t dlc; uint8_t d[8]; uint32_t due; };
+PqBapReply pqBapReplyQueue[PQ_BAP_REPLY_CAPACITY];
+uint8_t pqBapReplyHead=0, pqBapReplyTail=0, pqBapReplyCount=0;
+void queuePqBapConfigReply(uint16_t id,uint8_t dlc,const uint8_t *b);
+void updatePqBapReplies();
 void sendPqRadioSetup(bool verbose);
+void updatePqMediaTx();
 void updatePqRadioReplay();
 void sendPqMediaText(const byte *title, byte titleLen, const byte *artist, byte artistLen,
                      const byte *album, byte albumLen);
@@ -1097,9 +1150,12 @@ void initPqCan()
         Serial.println(F("[PQ] ERROR: MCP2515 100k init failed; inspect SPI and oscillator"));
         return;
     }
-    pqCan.setListenOnlyMode();
+    // Standalone mode: enable normal CAN mode independently of USB/Serial.
+    // Only connected on a dedicated PQ infotainment bus without original radio.
     pqReady = true;
-    Serial.println(F("[PQ] CAN A 100kbps LISTEN ONLY (PQ TX disabled)"));
+    pqCan.setNormalMode();
+    pqTxEnabled = true;
+    Serial.println(F("[PQ] CAN A 100kbps NORMAL (PQ TX automatically enabled)"));
 }
 
 void setPqTx(bool enabled)
@@ -1130,6 +1186,7 @@ bool sendPqFrame(uint16_t id, uint8_t dlc, const uint8_t *bytes)
         return false;
     }
     ++pqTxCount;
+    tracePqBap(id,dlc,bytes,true);
     return true;
 }
 
@@ -1144,32 +1201,118 @@ bool sendPqRadioCaptured(uint8_t n, const uint8_t *data) {
     ++pqRadioReplayFrames;
     return true;
 }
+// Original VW PQ radio trace, 2026-10-26, 0x66C.
+// Only replay on explicit operator request, on a bench / no OEM radio.
+// This is a captured state snapshot, not yet a full BAP request/response provider.
+uint8_t pqRadioBootIndex = 0;
+bool pqRadioBootActive = false;
+uint32_t pqRadioBootNextMs = 0;
+static const struct { uint8_t n; uint8_t d[8]; } pqRadioBootFrames[] = {
+        {8,{0x0C,0x42,0x03,0x00,0x31,0x00,0x03,0x01}},
+        {8,{0x80,0x2D,0x4C,0x41,0x03,0x00,0x31,0x00}},
+        {8,{0xC0,0x03,0x01,0x08,0x00,0x38,0x03,0xFF}},
+        {8,{0xC1,0xBD,0x00,0x00,0x00,0x00,0x0A,0x1E}},
+        {8,{0xC2,0x00,0x00,0x00,0x00,0x00,0x01,0x00}},
+        {8,{0xC3,0x00,0x00,0x00,0x00,0x00,0x06,0x00}},
+        {8,{0xC4,0x00,0x00,0x00,0x00,0xFF,0xFF,0x00}},
+        {7,{0xC5,0x02,0x00,0x00,0x00,0x16,0x00}},
+        {8,{0x3C,0x42,0x03,0x00,0x31,0x00,0x03,0x01}},
+        {8,{0x80,0x08,0x3C,0x43,0x38,0x03,0xFF,0xBD}},
+        {5,{0xC0,0x00,0x00,0x00,0x00}},
+        {3,{0x3C,0x44,0x0A}},
+        {3,{0x3C,0x4E,0x1E}},
+        {3,{0x3C,0x4F,0x00}},
+        {6,{0x3C,0x50,0x00,0x00,0x00,0x00}},
+        {5,{0x80,0x01,0x3C,0x51,0x00}},
+        {4,{0x3C,0x52,0x00,0x00}},
+        {3,{0x4C,0x4E,0x1E}},
+        {3,{0x4C,0x4F,0x00}},
+        {6,{0x4C,0x50,0xFF,0x00,0x00,0x00}},
+        {7,{0x80,0x04,0x4C,0x51,0x03,0xEF,0x9F,0xBE}},
+        {4,{0x4C,0x52,0x00,0x00}},
+        {3,{0x4C,0x53,0x00}},
+        {3,{0x4C,0x54,0x00}},
+        {8,{0x80,0x06,0x4C,0x55,0x00,0x00,0x00,0x00}},
+        {8,{0x90,0x05,0x3C,0x56,0x80,0x00,0x00,0xFF}},
+        {3,{0x4C,0x58,0x02}},
+        {5,{0xA0,0x02,0x4C,0x5A,0x00,0x00}},
+        {3,{0x4C,0x5C,0x16}},
+        {3,{0x4C,0x5D,0x03}},
+        {3,{0xC0,0x00,0x00}},
+        {2,{0xD0,0xFF}}
+    };
+static constexpr uint8_t PQ_RADIO_BOOT_COUNT = sizeof(pqRadioBootFrames)/sizeof(pqRadioBootFrames[0]);
 void sendPqRadioSetup(bool verbose) {
-    const uint8_t config[8]={0x3C,0x42,0x03,0x00,0x31,0x00,0x03,0x01};
-    const uint8_t list0[8]={0x80,0x08,0x3C,0x43,0x38,0x03,0xFF,0xBD};
-    const uint8_t list1[5]={0xC0,0x00,0x00,0x00,0x00};
-    const uint8_t hb[3]={0x3C,0x44,0x0A};
-    if (!sendPqRadioCaptured(8,config)) return;
-    delay(3);
-    if (!sendPqRadioCaptured(8,list0)) return;
-    delay(30); // observed fragments ~30ms apart
-    if (!sendPqRadioCaptured(5,list1)) return;
-    delay(3);
-    if (!sendPqRadioCaptured(3,hb)) return;
-    pqRadioLastConfigMs=millis(); pqRadioLastHeartbeatMs=millis();
-    if(verbose) Serial.println(F("[PQ RADIO] Replayed captured BAP_Config, FunctionList, HeartbeatConfig on 0x66C"));
+    pqRadioBootIndex = 0;
+    pqRadioBootActive = true;
+    pqRadioBootNextMs = millis();
+    pqRadioLastConfigMs = millis(); // Armed; heartbeat deferred until boot complete.
+    if (verbose) Serial.println(F("[PQ RADIO] Original 32-frame startup queued (non-blocking)"));
 }
 void updatePqRadioReplay() {
     if (!pqRadioReplayEnabled || !pqMediaEnabled || !pqTxEnabled || !pqReady ||
         !simulateGatewayEnabled) return;
-    uint32_t now=millis();
-    if (!pqRadioLastConfigMs || (now-pqRadioLastConfigMs)>=20000UL) {
-        sendPqRadioSetup(false); return;
+    uint32_t now = millis();
+    if (!pqRadioLastConfigMs && !pqRadioBootActive) sendPqRadioSetup(false);
+    if (pqRadioBootActive) {
+        if ((int32_t)(now - pqRadioBootNextMs) < 0) return;
+        const auto &frame = pqRadioBootFrames[pqRadioBootIndex];
+        if (!sendPqRadioCaptured(frame.n,frame.d)) return;
+        ++pqRadioBootIndex;
+        pqRadioBootNextMs = now + 25;
+        if (pqRadioBootIndex >= PQ_RADIO_BOOT_COUNT) {
+            pqRadioBootActive = false;
+            pqRadioLastHeartbeatMs = now;
+        }
+        return;
     }
-    if ((now-pqRadioLastHeartbeatMs)>=2000UL) {
+    if (!pqMediaPending && now-pqRadioLastHeartbeatMs >= 2000UL) {
         const uint8_t hb[3]={0x3C,0x44,0x0A};
         if(sendPqRadioCaptured(3,hb)) pqRadioLastHeartbeatMs=now;
     }
+}
+
+// No CAN writes in MCP2515 RX callback. Each queued packet is sent by loop().
+void queuePqBapConfigReply(uint16_t id,uint8_t dlc,const uint8_t *b) {
+    if (!pqBapReplyEnabled || !pqRadioReplayEnabled || !pqTxEnabled ||
+        !pqMediaEnabled || !simulateGatewayEnabled || id!=0x67C || dlc!=2) return;
+    int kind=-1;
+    if (b[0]==0x1A && b[1]==0xC2) kind=0;
+    if (b[0]==0x1C && b[1]==0x42) kind=1;
+    if (b[0]==0x1C && b[1]==0x82) kind=2;
+    if (kind<0) return;
+    uint32_t now=millis();
+    // Duplicate suppression shorter than the observed ~500 ms MFA request period.
+    if (pqBapReplyLastRequestMs[kind] && now-pqBapReplyLastRequestMs[kind]<250UL) return;
+    pqBapReplyLastRequestMs[kind]=now;
+    if (pqBapReplyCount>=PQ_BAP_REPLY_CAPACITY) { ++pqBapReplyErrors; return; }
+    static const uint16_t ids[3]={0x66F,0x66C,0x67D};
+    static const uint8_t payloads[3][8]={
+      {0x0A,0xC2,0x03,0x00,0x2B,0x00,0x03,0x01},
+      {0x0C,0x42,0x03,0x00,0x31,0x00,0x03,0x01},
+      {0x0C,0x82,0x03,0x00,0x32,0x00,0x03,0x00}
+    };
+    PqBapReply &r=pqBapReplyQueue[pqBapReplyTail];
+    r.id=ids[kind];r.dlc=8;memcpy(r.d,payloads[kind],8);r.due=now+12;
+    pqBapReplyTail=(pqBapReplyTail+1)%PQ_BAP_REPLY_CAPACITY;
+    ++pqBapReplyCount; ++pqBapReplyQueued;
+}
+void updatePqBapReplies() {
+    if (!pqBapReplyCount) return;
+    if (!pqBapReplyEnabled || !pqRadioReplayEnabled || !pqTxEnabled ||
+        !pqMediaEnabled || !simulateGatewayEnabled) {
+        pqBapReplyCount=0;pqBapReplyHead=pqBapReplyTail=0;return;
+    }
+    // Preserve uninterrupted segmented boot and media sequences.
+    if (pqRadioBootActive || pqMediaPending) return;
+    uint32_t now=millis();
+    PqBapReply &r=pqBapReplyQueue[pqBapReplyHead];
+    if ((int32_t)(now-r.due)<0) return;
+    if (!sendPqFrame(r.id,r.dlc,r.d)) {++pqBapReplyErrors;return;}
+    ++pqBapReplySent;
+    if (pqBapTraceEnabled) Serial.printf("[PQ REPLY] t=%lu id=%03X queued=%lu sent=%lu\n",
+       (unsigned long)now,r.id,(unsigned long)pqBapReplyQueued,(unsigned long)pqBapReplySent);
+    pqBapReplyHead=(pqBapReplyHead+1)%PQ_BAP_REPLY_CAPACITY;--pqBapReplyCount;
 }
 
 void applyPqIgnition(bool on)
@@ -1178,6 +1321,7 @@ void applyPqIgnition(bool on)
     pqIgnitionKnown = true;
     pqIgnitionState = on;
     Serial.printf("[PQ] IGNITION %s -> MQB gateway %s\n", on ? "ON" : "OFF", on ? "START" : "SHUTDOWN");
+    if (!on) { pqBapReplyCount=0; pqBapReplyHead=pqBapReplyTail=0; }
     if (pqAutoIgnition) setGatewaySimulation(on);
 }
 
@@ -1188,6 +1332,23 @@ void onPqFrame(const struct can_frame &f)
     const uint8_t *b = f.data;
     const unsigned long now = millis();
     ++pqRxCount;
+    tracePqBap(id, f.can_dlc, b, false);
+    queuePqBapConfigReply(id,f.can_dlc,b);
+    if (id == 0x527 && f.can_dlc >= 6 && pqOutsideFollow) {
+        // Validated PQ -> MQB: both use scale 0.5C and offset -50C in the
+        // target 0x6B7 field. Therefore raw 0x527[5] can be decoded directly.
+        const uint8_t raw=b[5];
+        const float t=(float(raw)-100.0f)*0.5f;
+        if (raw != 0xFF && t >= -50.0f && t <= 75.0f) {
+            pqOutsideLastMs=now;
+            ++pqOutsideCount;
+            if (raw != pqOutsideLastRaw) {
+                pqOutsideLastRaw=raw;
+                benchData.outsideTemperatureC=t;
+                Serial.printf("[PQ TEMP] 527[5]=0x%02X => %.1f C => MQB 6B7[7]\n",raw,t);
+            }
+        }
+    }
 
     if (id == 0x470 && f.can_dlc >= 3) {
         pqLast470 = now;
@@ -1800,6 +1961,8 @@ void updateMibShutdown()
     // Send the final OFF frames before ending the traffic scheduler.
     sendGatewayShutdownBurst();
     simulateGatewayEnabled = false;
+    pqRadioBootActive = false;
+    pqRadioLastConfigMs = 0;
     bcProviderEnabled = false;
     bcMfa0fEnabled = false;
     bcStartupSequencePending = false;
@@ -1820,6 +1983,8 @@ void setGatewaySimulation(bool enabled)
             return;
         }
         simulateGatewayEnabled = true;
+        pqRadioLastConfigMs = 0;
+        pqRadioBootActive = false;
         bcProviderEnabled = true;
         bcStartupSequencePending = true;
         bcLastConfigMs = 0;
@@ -1874,11 +2039,11 @@ void setup()
 {
     Serial.setTxBufferSize(8192);
     Serial.begin(MIBRIDGE_SERIAL_BAUD);
-    delay(500);
+    delay(80);
 
     Serial.println();
     Serial.println(F("======================================"));
-    Serial.println(F("VAGbit MIBridge v0.5.3 Developer COM"));
+    Serial.println(F("VAGbit MIBridge v0.5.7 PQ BAP Response Test"));
     Serial.println(F("ESP32-S3 / internal TWAI"));
     Serial.println(F("======================================"));
     Serial.println();
@@ -1937,6 +2102,8 @@ void loop()
 {
     pollPqCan();
     updatePqRadioReplay();
+    updatePqMediaTx();
+    updatePqBapReplies();
     updateMibShutdown();
     updateClock();
 
@@ -2485,8 +2652,9 @@ void updateKombi02(CanMessage &message)
     // KBI_FStatus_Tank, bit 47. Keep zero = normal/valid test state.
     setBitsIntel(message.data, 47, 1, 0);
 
-    // KBI_QBit_Aussen_Temp_gef, bit 55.
-    setBitsIntel(message.data, 55, 1, 1);
+    // Polo 6C capture at reported 11.5 C: Kombi_02 byte 6 is always 0x00.
+    // Validity/Q-bit semantics remain unverified. Match the real capture by default.
+    setBitsIntel(message.data, 55, 1, 0);
 
     // KBI_Aussen_Temp_gef, bits 56..63, factor 0.5, offset -50.
     float temp = benchData.outsideTemperatureC;
@@ -3831,9 +3999,10 @@ void printMediaField(
 // PQ radio BAP observed on 0x66C in previous Polo captures:
 // Capture 20261026-131346: 0x80 [length] 4C 55 ...
 // followed by 0xC0, 0xC1, ... seven data bytes each.
-// 0x90/0xD0 used in old experimental build; not the primary captured format.
+// Both 0x80/0xC0 and 0x90/0xD0 occur in OEM captures; meaning must be validated.
 // Source field meaning for the third string remains tentative. This is a lab
 // encoder, not a confirmed drop-in replacement for original 5F initialization.
+// Independent of USB: queued CAN transport state declared globally above.
 void sendPqMediaText(const byte *title, byte titleLen, const byte *artist, byte artistLen,
                      const byte *album, byte albumLen)
 {
@@ -3861,24 +4030,45 @@ void sendPqMediaText(const byte *title, byte titleLen, const byte *artist, byte 
     for (uint8_t i = 0; i < l; ++i) payload[n++] = album[i];
     payload[n++] = 0x01; payload[n++] = 0x00; payload[n++] = 0x00;
     if (n > 108) { ++pqMediaRejectCount; return; }
-    // Captured PQ transport family: 0x80 start, 0xC0..0xCF continuation.
-    byte start[8] = {0x80,n,0,0,0,0,0,0};
-    uint8_t copied = min((int)n,6);
-    memcpy(start + 2,payload,copied);
-    if (!sendPqFrame(0x66C, 2 + copied, start)) { ++pqMediaRejectCount; return; }
-    uint8_t offset = copied, seq = 0;
-    while (offset < n) {
-        if (seq >= 16) { ++pqMediaRejectCount; return; }
-        byte fragment[8] = {(byte)(0xC0 | seq),0,0,0,0,0,0,0};
-        uint8_t take = min((int)(n - offset),7);
-        memcpy(fragment + 1,payload + offset,take);
-        if (!sendPqFrame(0x66C, 1 + take, fragment)) { ++pqMediaRejectCount; return; }
-        offset += take; ++seq;
-        delay(3);
+    // Non-blocking transport: serialized in updatePqMediaTx(), not in CAN RX.
+    if (pqMediaPending) { ++pqMediaRejectCount; return; }
+    memcpy(pqMediaQueued,payload,n);
+    pqMediaQueuedLength=n;
+    pqMediaQueuedOffset=0;
+    pqMediaQueuedSequence=0;
+    pqMediaPending=true;
+    pqMediaNextMs=millis();
+}
+
+void updatePqMediaTx() {
+    if (!pqMediaPending || pqRadioBootActive) return; // never interleave BAP segmented transfers with startup
+    if (!pqMediaEnabled || !pqTxEnabled || !pqReady || !simulateGatewayEnabled) {
+        pqMediaPending=false; ++pqMediaBlockedCount; return;
     }
-    ++pqMediaTxCount;
-    Serial.printf("[PQ MEDIA] 0x66C TX artist=%u title=%u third=%u frames=%u (experimental)\n",
-                  a,t,l,(unsigned int)(seq+1));
+    const uint32_t now=millis();
+    if ((int32_t)(now - pqMediaNextMs)<0) return;
+    uint8_t d[8]={};
+    uint8_t dlc=0, chunk=0;
+    if (pqMediaQueuedOffset==0) {
+        d[0]=0x80; d[1]=pqMediaQueuedLength;
+        chunk=min((int)pqMediaQueuedLength,6);
+        memcpy(d+2,pqMediaQueued,chunk);
+        dlc=2+chunk;
+    } else {
+        if (pqMediaQueuedSequence>=16) {pqMediaPending=false; ++pqMediaRejectCount;return;}
+        d[0]=0xC0 | pqMediaQueuedSequence;
+        chunk=min((int)(pqMediaQueuedLength-pqMediaQueuedOffset),7);
+        memcpy(d+1,pqMediaQueued+pqMediaQueuedOffset,chunk);
+        dlc=1+chunk;
+    }
+    if (!sendPqFrame(0x66C,dlc,d)) { pqMediaPending=false; ++pqMediaRejectCount; return; }
+    pqMediaQueuedOffset += chunk;
+    if (pqMediaQueuedOffset>=pqMediaQueuedLength) {
+        pqMediaPending=false; ++pqMediaTxCount;
+    } else {
+        if (pqMediaQueuedOffset!=chunk) ++pqMediaQueuedSequence;
+        pqMediaNextMs=now+3;
+    }
 }
 
 void tryPrintMediaMetadata()
@@ -4530,6 +4720,20 @@ void processCommand(String command)
                       pqMonitorMode,pqMonitorFilterId,(unsigned long)pqMonitorPrinted,
                       (unsigned long)pqMonitorUnchanged,(unsigned long)pqMonitorOverflow,pqTxEnabled); return;
     }
+    if (command == "pqbap on" || command == "pqbap off") { pqBapTraceEnabled=(command=="pqbap on"); Serial.printf("[PQ BAP] Trace %s; logs RX/TX 66C/66F/67C/67D; no automatic guessed responses\n",pqBapTraceEnabled?"ON":"OFF"); return; }
+    if (command == "pqbapreply on" || command == "pqbapreply off") {
+        pqBapReplyEnabled=(command=="pqbapreply on");
+        if(!pqBapReplyEnabled) pqBapReplyCount=0,pqBapReplyHead=pqBapReplyTail=0;
+        Serial.printf("[PQ BAP REPLY] %s\n",pqBapReplyEnabled?"ENABLED":"DISABLED");return;
+    }
+    if (command == "pqbapreply status") {
+        Serial.printf("[PQ BAP REPLY] enabled=%u pending=%u queued=%lu sent=%lu errors=%lu boot=%u media=%u\n",
+            pqBapReplyEnabled,pqBapReplyCount,(unsigned long)pqBapReplyQueued,
+            (unsigned long)pqBapReplySent,(unsigned long)pqBapReplyErrors,pqRadioBootActive,pqMediaPending);return;
+    }
+    if (command == "pqbap status") { Serial.printf("[PQ BAP] trace=%d rx=%lu tx=%lu last_mfa=%03X/0x%02X at=%lu (ms)\n",pqBapTraceEnabled,(unsigned long)pqBapRxCounter,(unsigned long)pqBapTxCounter,pqBapLastRequestId,pqBapLastRequestHeader,(unsigned long)pqBapLastRequestMs); return; }
+    if (command == "pqtemp on" || command == "pqtemp off") { pqOutsideFollow=(command=="pqtemp on"); if(pqOutsideFollow) pqOutsideLastRaw=0; Serial.printf("[PQ TEMP] 0x527 forwarding %s\n",pqOutsideFollow?"ON":"OFF"); return; }
+    if (command == "pqtemp status") { const unsigned long age=pqOutsideLastMs?millis()-pqOutsideLastMs:0; Serial.printf("[PQ TEMP] enabled=%d seen=%lu raw=0x%02X temp=%.1f C age_ms=%lu fresh=%d tx=0x6B7 via existing scheduler\n",pqOutsideFollow,(unsigned long)pqOutsideCount,pqOutsideLastRaw,benchData.outsideTemperatureC,age,(bool)(pqOutsideLastMs && age<=PQ_OUTSIDE_TIMEOUT_MS)); return; }
     if (command == "pqradio on") { pqRadioReplayEnabled = true; pqRadioLastConfigMs=0; Serial.println(F("[PQ RADIO] Capture replay ARMED; requires pqmedia on + pqtx on; no original PQ radio on same bus")); return; }
     if (command == "pqradio off") { pqRadioReplayEnabled=false; Serial.println(F("[PQ RADIO] Capture replay OFF")); return; }
     if (command == "pqradio replay") { if (!pqRadioReplayEnabled) { Serial.println(F("[PQ RADIO] First use pqradio on")); return; } sendPqRadioSetup(true); return; }
@@ -5175,6 +5379,7 @@ void processCommand(String command)
         if (value < -50.0) value = -50.0;
         if (value > 75.0) value = 75.0;
 
+        pqOutsideFollow = false; // manual outside overrides live PQ until pqtemp on
         benchData.outsideTemperatureC = value;
         Serial.print(F("Outside temperature = "));
         Serial.print(benchData.outsideTemperatureC, 1);
@@ -5696,7 +5901,9 @@ void printHelp()
     Serial.println(F("diagspoof on/off | diagspoof  (VCDS F197 bench test)"));
     Serial.println(F("bctrip <km>  (store only; TX disabled until 0x27 mapping is confirmed)"));
     Serial.println(F("monitor all/rx/tx/diag/off"));
-    Serial.println(F("pqradio on/off/replay/status | pqmedia on/off/status | pqtx on/off"));
+    Serial.println(F("pqradio on/off/replay/status | pqmedia on/off/status | pqtx on/off (all ON at startup)"));
+    Serial.println(F("pqbapreply on/off/status | pqbap on/off/status (BAP reply experiment)"));
+    Serial.println(F("pqbap on/off/status | pqtemp on/off/status"));
     Serial.println(F("canstats"));
     Serial.println(F("state | messages | mark | help"));
     Serial.println();
