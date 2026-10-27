@@ -73,6 +73,7 @@ bool pqAutoIgnition = true;
 bool pqIgnitionKnown = false;
 bool pqIgnitionState = false;
 uint32_t pqLast470 = 0;
+uint32_t pqLast531 = 0;
 uint32_t pqLastClock = 0;
 uint32_t pqLastMfsw = 0;
 uint32_t pqRxCount = 0;
@@ -80,6 +81,11 @@ uint32_t pqTxCount = 0;
 uint32_t pqTxErrors = 0;
 uint8_t pqOnVotes = 0;
 uint8_t pqOffVotes = 0;
+// Starter/cranking guard: PQ 0x531[0] bit7 has been observed during terminal transitions.
+uint32_t pqCrankHoldUntilMs = 0;
+uint32_t pqOffCandidateSinceMs = 0;
+static constexpr uint32_t PQ_CRANK_HOLD_MS = 1500;
+static constexpr uint32_t PQ_OFF_CONFIRM_MS = 450;
 uint8_t pqLastButton = 0;
 uint8_t pqLightRaw = 0;
 
@@ -90,7 +96,7 @@ static constexpr uint8_t MIB_DISPLAY_NIGHT_RAW = 85;
 static constexpr uint8_t MIB_BUTTON_DAY_PCT = 0;
 static constexpr uint8_t MIB_BUTTON_NIGHT_PCT = 60;
 // Experimental graceful shutdown; adjust according to 5F CAN traces.
-static constexpr uint32_t MIB_SHUTDOWN_GRACE_MS = 2500UL;
+static constexpr uint32_t MIB_SHUTDOWN_GRACE_MS = 800UL;
 // Live configurable brightness values; defaults above are only startup presets.
 uint8_t dayDisplayRaw = MIB_DISPLAY_DAY_RAW;
 uint8_t nightDisplayRaw = MIB_DISPLAY_NIGHT_RAW;
@@ -1320,6 +1326,7 @@ void applyPqIgnition(bool on)
     if (pqIgnitionKnown && pqIgnitionState == on) return;
     pqIgnitionKnown = true;
     pqIgnitionState = on;
+    if (!on) { pqCrankHoldUntilMs = 0; pqOffCandidateSinceMs = 0; }
     Serial.printf("[PQ] IGNITION %s -> MQB gateway %s\n", on ? "ON" : "OFF", on ? "START" : "SHUTDOWN");
     if (!on) { pqBapReplyCount=0; pqBapReplyHead=pqBapReplyTail=0; }
     if (pqAutoIgnition) setGatewaySimulation(on);
@@ -1350,14 +1357,40 @@ void onPqFrame(const struct can_frame &f)
         }
     }
 
+    // PQ terminal source: 0x531 byte0 bit0, observed on real PQ recordings:
+    // IGNITION ON: 01; terminal transition/cranking: C1 (bit0 still ON);
+    // genuine IGNITION OFF: 00. 0x470 is a lighting-related status and
+    // may remain 40/43 after ignition OFF, so it MUST NOT drive ignition.
+    if (id == 0x531 && f.can_dlc >= 1) {
+        pqLast531 = now;
+        const bool terminalActive = (b[0] & 0x01) != 0;
+        static uint8_t last531Byte = 0xFF;
+        if (b[0] != last531Byte) {
+            Serial.printf("[PQ TERM] 531[0]=0x%02X T15(bit0)=%u transition(bit7)=%u\n",
+                b[0], (unsigned)terminalActive, (unsigned)((b[0] & 0x80) != 0));
+            last531Byte = b[0];
+        }
+        if (terminalActive) {
+            pqOnVotes = min((int)pqOnVotes+1, 5);
+            pqOffVotes = 0;
+            pqOffCandidateSinceMs = 0;
+            if (b[0] & 0x80) pqCrankHoldUntilMs = now + PQ_CRANK_HOLD_MS;
+            if (pqOnVotes >= 3) applyPqIgnition(true);
+        } else {
+            pqOnVotes = 0;
+            pqOffVotes = min((int)pqOffVotes+1, 5);
+            if (!pqOffCandidateSinceMs) pqOffCandidateSinceMs = now;
+            const bool crankGuard = pqCrankHoldUntilMs &&
+                ((int32_t)(now - pqCrankHoldUntilMs) < 0);
+            if (pqOffVotes >= 3 && now - pqOffCandidateSinceMs >= PQ_OFF_CONFIRM_MS && !crankGuard)
+                applyPqIgnition(false);
+        }
+        return;
+    }
     if (id == 0x470 && f.can_dlc >= 3) {
         pqLast470 = now;
-        // From captured PQ25 input: ignition candidate bit7 of byte0.
-        const bool on = (b[0] & 0x80) != 0;
-        pqOnVotes = on ? min((int)pqOnVotes + 1, 5) : 0;
-        pqOffVotes = on ? 0 : min((int)pqOffVotes + 1, 5);
-        if (pqOnVotes >= 5) applyPqIgnition(true);
-        if (pqOffVotes >= 5) applyPqIgnition(false);
+        // This message remains present (sometimes 0x40/0x43) even while
+        // ignition is OFF. Use only for dimming, never as terminal status.
         if (pqDimLogEnabled) {
             bool changed = !pqLast470Valid;
             for (uint8_t i = 0; i < 8 && i < f.can_dlc; i++)
@@ -1374,8 +1407,8 @@ void onPqFrame(const struct can_frame &f)
         // Illumination from measured byte2; raw value, not percentages.
         if (b[2] != pqLightRaw) {
             pqLightRaw = b[2];
-            // Keep the last active dimming while terminal 15 is off.
-            // Vehicle illumination values can change as modules shut down.
+            // Do not let late 0x470 lighting frames reactivate 58xs/58xt
+            // during the shutdown grace window.
             if (!mibShutdownPending) applyPqLighting();
             Serial.printf("[PQ] ILLUM raw=0x%02X night=%d display=%u buttons=%u\n",
                           pqLightRaw, lighting.nightDesign,
@@ -1428,11 +1461,14 @@ void pollPqCan()
         logPqReceive(frame);
         onPqFrame(frame);
     }
-    if (pqIgnitionKnown && pqLast470 && (millis()-pqLast470)>1500) {
-        // Lost-heartbeat is UNKNOWN, not evidence of OFF. Never infer contact OFF!
-        pqIgnitionKnown=false;
-        pqOnVotes=pqOffVotes=0;
-        Serial.println(F("[PQ] WARNING: 0x470 timeout: ignition unknown; holding last MQB state"));
+    if (pqLast531 && (millis()-pqLast531)>1500) {
+        // Signal missing = UNKNOWN, never force ignition OFF or ON.
+        if (pqIgnitionKnown) {
+            pqIgnitionKnown = false;
+            pqOnVotes=pqOffVotes=0;
+            pqOffCandidateSinceMs=0;
+            Serial.println(F("[PQ] WARNING: 0x531 timeout: ignition unknown; holding last MQB state"));
+        }
     }
     if (pqLastMfsw && (millis()-pqLastMfsw)>300) pqLastButton=0;
 }
@@ -1930,7 +1966,7 @@ void sendGatewayShutdownBurst()
 
 void applyPqLighting()
 {
-    if (mibShutdownPending) return; // freeze 0x5F0 through shutdown grace
+    if (mibShutdownPending) return; // keep key illumination at zero during NM grace
     // Daytime display must remain bright even when vehicle exterior lights are OFF.
     // 58xs/58xt control button illumination independently from display brightness.
     const bool night = pqLightRaw != 0;
@@ -2011,8 +2047,9 @@ void setGatewaySimulation(bool enabled)
     if (mibShutdownPending) return;
 
     // Phase 1: Terminal 15 and engine OFF. Terminal S stays ON briefly.
-    // Freeze currently active 0x5F0 brightness during the grace period.
-    // Keep gateway NM + vehicle CAN alive, otherwise the MIB simply cuts out.
+    // Keep DISPLAY brightness during the shutdown grace period, but switch
+    // button illumination 58xs/58xt OFF immediately on Terminal 15 falling.
+    // Keep gateway NM + vehicle CAN alive for a clean MIB shutdown.
     vehicle.terminal15 = false;
     vehicle.terminalX = false;
     vehicle.terminal50 = false;
@@ -2026,6 +2063,20 @@ void setGatewaySimulation(bool enabled)
     mfsw.releasePending = false;
     mibShutdownStartedMs = millis();
     mibShutdownPending = true;
+
+    // Dimmung_01 0x5F0: DI_KL_58xs and DI_KL_58xt control the
+    // illuminated keys. They must not remain ON during the NM grace window.
+    // Preserve 58xd (display brightness) until MIB shutdown is complete.
+    lighting.dimming58xs = 0;
+    lighting.dimming58xt = 0;
+    lighting.nightDesign = false;
+    byte dimmingOff[8] = {};
+    dimmingOff[0] = lighting.dimming58xd;
+    dimmingOff[3] = lighting.photoSensor & 0xFF;
+    dimmingOff[4] = (lighting.photoSensor >> 8) & 0xFF;
+    const bool dimmingOffSent = sendRawCan(0x5F0, false, 8, dimmingOff);
+    Serial.printf("[MQB] Button illumination OFF immediately (58xs=0 58xt=0, 0x5F0 TX=%s)\n",
+                  dimmingOffSent ? "OK" : "FAILED; periodic retry remains active");
     Serial.printf("[MQB] Ignition OFF: Terminal 15=0, S=1, NM alive for %lu ms\n",
                   (unsigned long)MIB_SHUTDOWN_GRACE_MS);
 }
@@ -2043,7 +2094,7 @@ void setup()
 
     Serial.println();
     Serial.println(F("======================================"));
-    Serial.println(F("VAGbit MIBridge v0.5.7 PQ BAP Response Test"));
+    Serial.println(F("VAGbit MIBridge v0.5.7.5 PQ BAP + Faster Graceful Shutdown"));
     Serial.println(F("ESP32-S3 / internal TWAI"));
     Serial.println(F("======================================"));
     Serial.println();
@@ -4782,7 +4833,7 @@ void processCommand(String command)
     if (command == "pqtx on") { setPqTx(true); return; }
     if (command == "pqtx off") { setPqTx(false); return; }
     if (command == "pqstats") {
-        Serial.printf("[PQ] rx=%lu tx=%lu txErrors=%lu last470=%lu lastClock=%lu ignitionKnown=%d ignitionOn=%d pqTx=%d\n",
+        Serial.printf("[PQ] rx=%lu tx=%lu txErrors=%lu last470=%lu last531=%lu lastClock=%lu ignitionKnown=%d ignitionOn=%d pqTx=%d\n",
            (unsigned long)pqRxCount, (unsigned long)pqTxCount, (unsigned long)pqTxErrors,
            (unsigned long)pqLast470, (unsigned long)pqLastClock,
            pqIgnitionKnown, pqIgnitionState, pqTxEnabled);
