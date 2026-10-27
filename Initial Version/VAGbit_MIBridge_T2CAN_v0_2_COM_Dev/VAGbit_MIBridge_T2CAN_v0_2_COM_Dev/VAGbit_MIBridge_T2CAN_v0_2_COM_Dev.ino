@@ -1409,7 +1409,7 @@ void onPqFrame(const struct can_frame &f)
             pqLightRaw = b[2];
             // Do not let late 0x470 lighting frames reactivate 58xs/58xt
             // during the shutdown grace window.
-            if (!mibShutdownPending) applyPqLighting();
+            if (!mibShutdownPending && simulateGatewayEnabled && pqIgnitionKnown && pqIgnitionState) applyPqLighting();
             Serial.printf("[PQ] ILLUM raw=0x%02X night=%d display=%u buttons=%u\n",
                           pqLightRaw, lighting.nightDesign,
                           lighting.dimming58xd, lighting.dimming58xs);
@@ -1969,7 +1969,7 @@ void applyPqLighting()
     if (mibShutdownPending) return; // keep key illumination at zero during NM grace
     // Daytime display must remain bright even when vehicle exterior lights are OFF.
     // 58xs/58xt control button illumination independently from display brightness.
-    const bool night = pqLightRaw != 0;
+    const bool night = (pqIgnitionKnown && pqIgnitionState && simulateGatewayEnabled && !mibShutdownPending && pqLightRaw != 0);
     lighting.lightsEnabled = true; // Dimmung_01 must be populated in BOTH modes.
     lighting.nightDesign = night;
     uint8_t display = night ? nightDisplayRaw : dayDisplayRaw;
@@ -1981,8 +1981,8 @@ void applyPqLighting()
         buttons = (uint8_t)(pqWheelButtonMin + (steps * ((int)pqWheelButtonMax - pqWheelButtonMin) + 37) / 74);
     }
     lighting.dimming58xd = display;
-    lighting.dimming58xs = buttons;
-    lighting.dimming58xt = buttons;
+    lighting.dimming58xs = night ? buttons : 0;
+    lighting.dimming58xt = night ? buttons : 0;
 }
 
 // Nonblocking completion. Leave the simulated gateway alive for a short time
@@ -1994,6 +1994,17 @@ void updateMibShutdown()
     if ((uint32_t)(millis() - mibShutdownStartedMs) < MIB_SHUTDOWN_GRACE_MS) return;
     mibShutdownPending = false;
     setIgnitionOff(); // Terminal S -> OFF, remainder already OFF
+    // Send final lamp-OFF even if the PQ switch is still at parking/headlight ON.
+    // 58xd=0 as well, after the one-second visual grace period.
+    lighting.dimming58xd = 0;
+    lighting.dimming58xs = 0;
+    lighting.dimming58xt = 0;
+    lighting.nightDesign = false;
+    const uint8_t finalDimmingOff[8] = {};
+    const bool finalDimmingOk = sendRawCan(0x5F0, false, 8, finalDimmingOff);
+    Serial.printf("[MQB] Final 0x5F0 all OFF, ignition=%u lightRaw=%02X TX=%s\n",
+                  (unsigned)(pqIgnitionKnown && pqIgnitionState), pqLightRaw,
+                  finalDimmingOk ? "OK" : "FAILED");
     // Send the final OFF frames before ending the traffic scheduler.
     sendGatewayShutdownBurst();
     simulateGatewayEnabled = false;
@@ -2094,7 +2105,7 @@ void setup()
 
     Serial.println();
     Serial.println(F("======================================"));
-    Serial.println(F("VAGbit MIBridge v0.5.7.5 PQ BAP + Faster Graceful Shutdown"));
+    Serial.println(F("VAGbit MIBridge v0.5.7.6 PQ BAP + Ignition-Gated Lighting"));
     Serial.println(F("ESP32-S3 / internal TWAI"));
     Serial.println(F("======================================"));
     Serial.println();
