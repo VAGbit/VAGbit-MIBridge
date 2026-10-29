@@ -8,7 +8,7 @@
 #include <Update.h>
 #include <ArduinoOTA.h>
 
-#define VAGBIT_FIRMWARE_VERSION "1.1.14-mibridge-t2can-0.5-pq-capture"
+#define VAGBIT_FIRMWARE_VERSION "1.1.14-mibridge-t2can-0.5.9.3"
 #define VAGBIT_UPDATE_CHANNEL "development"
 // This must remain 0 for beta and customer builds.
 #define VAGBIT_ALLOW_UNAUTHENTICATED_PROVISIONING 0
@@ -74,6 +74,8 @@ bool pqIgnitionKnown = false;
 bool pqIgnitionState = false;
 uint32_t pqLast470 = 0;
 uint32_t pqLast531 = 0;
+uint8_t pqLast531Raw = 0xFF; // wake diagnostics; retain most recent ignition signal
+uint32_t pqLightWakeEvents = 0;
 uint32_t pqLastClock = 0;
 uint32_t pqLastMfsw = 0;
 uint32_t pqRxCount = 0;
@@ -85,7 +87,8 @@ uint8_t pqOffVotes = 0;
 uint32_t pqCrankHoldUntilMs = 0;
 uint32_t pqOffCandidateSinceMs = 0;
 static constexpr uint32_t PQ_CRANK_HOLD_MS = 1500;
-static constexpr uint32_t PQ_OFF_CONFIRM_MS = 450;
+static constexpr uint32_t PQ_OFF_CONFIRM_MS = 750;
+static constexpr uint32_t PQ_IGNITION_ON_CONFIRM_FRAMES = 3;
 uint8_t pqLastButton = 0;
 uint8_t pqLightRaw = 0;
 
@@ -96,7 +99,7 @@ static constexpr uint8_t MIB_DISPLAY_NIGHT_RAW = 85;
 static constexpr uint8_t MIB_BUTTON_DAY_PCT = 0;
 static constexpr uint8_t MIB_BUTTON_NIGHT_PCT = 60;
 // Experimental graceful shutdown; adjust according to 5F CAN traces.
-static constexpr uint32_t MIB_SHUTDOWN_GRACE_MS = 800UL;
+static constexpr uint32_t MIB_SHUTDOWN_GRACE_MS = 1000UL;
 // Live configurable brightness values; defaults above are only startup presets.
 uint8_t dayDisplayRaw = MIB_DISPLAY_DAY_RAW;
 uint8_t nightDisplayRaw = MIB_DISPLAY_NIGHT_RAW;
@@ -167,11 +170,210 @@ uint32_t pqMediaTxCount = 0;
 uint32_t pqMediaRejectCount = 0;
 // PQ BAP tracing: diagnostics only; no guessed responses sent by default.
 bool pqBapTraceEnabled = false; // High-volume diagnostics remain opt-in
+// Compact diagnostic capture is ON at boot; detailed PQBAP stream stays opt-in.
+bool autoDiagEnabled = true;
+uint32_t autoDiagLastSummaryMs = 0;
+uint32_t autoDiagLastMusicSent = 0, autoDiagLastMusicFailed = 0;
+uint32_t autoDiagLastMqbTempOk = 0, autoDiagLastMqbTempFail = 0;
+uint32_t autoDiagMqbTempOk = 0, autoDiagMqbTempFail = 0;
+uint32_t autoDiagMqbTempLastLogMs = 0;
+
 uint32_t pqBapRxCounter = 0;
 uint32_t pqBapTxCounter = 0;
 uint32_t pqBapLastRequestMs = 0;
 uint16_t pqBapLastRequestId = 0;
 uint8_t pqBapLastRequestHeader = 0;
+
+// BAP protocol-level analysis, based on Dietmann PQ notes (header: opcode bits 6..4).
+// These are request observations, not guessed application-layer commands.
+bool pqBapSmartTrace = true;
+uint32_t pqBapSmartRequests = 0, pqBapSmartAudioRequests = 0;
+uint32_t pqBapSmartLastPrintMs = 0;
+// Navi recovery request detector: only arms a bounded OEM FunctionList replay.
+bool pqNaviRecoveryEnabled = false; // obsolete replay; superseded by documented NAVI property test
+bool pqNaviRecoveryPending = false;
+uint32_t pqNaviRecoveryLastMs = 0;
+uint32_t pqNaviRecoveryCount = 0;
+uint8_t pqNaviRepeatedRequests = 0;
+uint32_t pqNaviLastRequestMs = 0;
+uint32_t pqNaviFct16Requests = 0; // Must be declared before pqBapDecodeRequest().
+// Earlier reference: these globals are defined below the PQ decoder.
+extern bool pqAudioLiveEnabled;
+extern char pqAudioLiveStation[32];
+extern char pqAudioLiveLastSent[32];
+extern bool pqAudioLivePending;
+extern uint32_t pqAudioLiveDueMs;
+extern uint32_t pqAudioLiveLastTxMs;
+void pqBapDecodeRequest(uint16_t canId, uint8_t n, const uint8_t *d) {
+    if (!d || canId != 0x67C || n < 2) return;
+    // BAP transport: 0x80..0xBF starts, 0xC0..0xFF fragments.
+    const uint8_t top=d[0]&0xC0;
+    const int pos=(top==0x80 && n>=4) ? 2 : (top==0xC0 ? -1 : 0);
+    if(pos<0 || n < pos+2) return;
+    const uint8_t a=d[pos], b=d[pos+1];
+    const uint8_t op=(a>>4)&7;
+    const uint8_t lsg=((a&15)<<2)|(b>>6);
+    const uint8_t fn=b&63;
+    ++pqBapSmartRequests;
+    if(lsg==0x31) {
+        ++pqBapSmartAudioRequests;
+        if((fn==1 || fn==2) && op==1 && pqAudioLiveEnabled && pqAudioLiveStation[0] &&
+           millis()-pqAudioLiveLastTxMs>1200UL) {
+            pqAudioLivePending=true;
+            pqAudioLiveLastSent[0]='\0';
+            pqAudioLiveDueMs=millis()+100UL;
+        }
+    }
+    if(lsg==0x32 && fn==0x16) {
+        ++pqNaviFct16Requests;
+        const uint32_t naviNow=millis();
+        // On a sequence of repeated Get fct=0x16, trigger recovery no more than every 20s.
+        // This does NOT claim to answer fct=0x16; it only replays captured OEM init.
+        if (pqNaviLastRequestMs && (naviNow-pqNaviLastRequestMs)<2400UL) {
+            if (pqNaviRepeatedRequests < 255) ++pqNaviRepeatedRequests;
+        } else pqNaviRepeatedRequests=1;
+        pqNaviLastRequestMs=naviNow;
+        if (pqNaviRecoveryEnabled && pqNaviRepeatedRequests>=4 &&
+            (!pqNaviRecoveryLastMs || (naviNow-pqNaviRecoveryLastMs)>=20000UL)) {
+            pqNaviRecoveryPending=true;
+            pqNaviRecoveryLastMs=naviNow;
+            pqNaviRepeatedRequests=0;
+            Serial.printf("[PQ NAVI RECOVERY] repeated fct16; OEM 67D replay requested t=%lu\n",(unsigned long)naviNow);
+        }
+        if (pqBapSmartTrace) {
+            Serial.printf("[PQ NAVI REQUEST] t=%lu op=%u fct=16 bytes=",(unsigned long)millis(),op);
+            for(uint8_t k=0;k<n;k++) Serial.printf("%02X%s",d[k],k+1<n?" ":"\n");
+        }
+    }
+    if(!pqBapSmartTrace) return;
+    // Rate limit unrelated BAP requests; always report GetAll/config/list/audio requests.
+    const uint32_t now=millis();
+    if(lsg!=0x31 && fn>4 && now-pqBapSmartLastPrintMs<1000UL) return;
+    pqBapSmartLastPrintMs=now;
+    Serial.printf("[PQ BAP RX] id=%03X lsg=%02X fct=%02X op=%u %s len=%u\n",
+       canId,lsg,fn,op,(top==0x80?"LONG":"SHORT"),n);
+}
+
+// v0.5.9.0: isolated, once-per-ignition AUDIO text transport experiment.
+// Uses the pre-existing (experimental) BAP 0x66C text encoder, not a guessed
+// navigation heartbeat. Turn off with `pqtext off` to A/B test safely.
+bool pqTextTestEnabled = false;
+bool pqTextTestPending = false;
+uint32_t pqTextTestDueMs = 0;
+uint32_t pqTextTestAttempts = 0;
+// Live radio -> confirmed KiSim BAP Audio fct=0x15 text path.
+bool pqAudioLiveEnabled = true;
+char pqAudioLiveStation[32] = {};
+char pqAudioLiveFrequency[12] = {};
+char pqAudioArtist[32] = {};
+char pqAudioAlbum[32] = {};
+bool pqAudioHasMetadata = false; // Only a VALID complete title/artist/album triplet sets this.
+bool pqAudioHasValidTitle = false;
+uint32_t pqAudioIgnitionOnMs = 0;
+uint32_t pqAudioLastRecoveryMs = 0;
+uint8_t pqAudioRecoveryAttempts = 0;
+static constexpr uint32_t PQ_AUDIO_TITLE_GRACE_MS = 3000UL;
+static constexpr uint32_t PQ_AUDIO_RECOVERY_FIRST_MS = 12000UL;
+static constexpr uint32_t PQ_AUDIO_RECOVERY_INTERVAL_MS = 20000UL;
+static constexpr uint8_t PQ_AUDIO_RECOVERY_MAX = 3;
+// A radio/track title can arrive ahead of the full MQB title/artist/album triplet.
+// Hold it briefly so an incoming complete metadata packet always wins.
+char pqAudioTitleCandidate[32] = {};
+uint32_t pqAudioCandidateDueMs = 0;
+uint32_t pqAudioCandidateSeenMs = 0;
+uint32_t pqAudioFullMetadataRxMs = 0;
+uint32_t pqAudioCandidateApplied = 0;
+uint32_t pqAudioTxCompleteCount = 0;
+uint32_t pqAudioTxAbortCount = 0;
+
+bool pqAudioLoadingQueued = false;
+uint32_t pqAudioSourceIgnored = 0;
+char pqAudioLiveLastSent[32] = {};
+char pqAudioLastArtist[32] = {};
+char pqAudioLastAlbum[32] = {};
+bool pqAudioLivePending = false;
+uint32_t pqAudioLiveDueMs = 0;
+uint32_t pqAudioLiveLastTxMs = 0;
+uint32_t pqAudioLiveUpdates = 0;
+uint32_t pqAudioLiveFailed = 0;
+// v0.5.9.0: fully reassembled MQB ASCII metadata fallback.
+char pqMqbTextBuffer[64] = {};
+uint8_t pqMqbTextLength = 0;
+uint8_t pqMqbChannel=0, pqMqbIndex=0;
+uint32_t pqAudioAsciiAccepted=0, pqAudioAsciiIgnored=0;
+bool pqNaviPropertiesEnabled = true; // reversible documented BAP Navigation_SD lab test
+uint32_t pqNaviPropertyNextMs = 0, pqNaviPropertyTx=0, pqNaviPropertyErrors=0;
+uint8_t pqNaviPropertyStep = 0;
+// v0.5.9.1: MQB navigation research capture. The existing decoder already
+// identifies the road-text field, but no validated MQB heading signal exists.
+char pqMqbCurrentStreet[64] = {}; // MQB 0x93: CURRENT street
+char pqMqbNextStreet[64] = {}; // MQB 0x94: NEXT road
+uint32_t pqMqbStreetLastRxMs = 0;
+uint32_t pqMqbStreetUpdates = 0;
+uint32_t pqMqbCompassProbeCount = 0;
+// Experimental MQB -> PQ Navigation_SD live bridge, default ON for bench.
+bool pqNaviLiveEnabled = true;
+uint8_t pqNaviHeading[3] = {};
+bool pqNaviHeadingValid = false;
+uint32_t pqNaviHeadingLastRxMs = 0;
+uint32_t pqNaviLiveNextMs = 0;
+uint32_t pqNaviLiveStreetDueMs = 0;
+uint32_t pqNaviLiveStreetSent = 0;
+uint32_t pqNaviLiveHeadingSent = 0;
+uint32_t pqNaviLiveErrors = 0;
+uint8_t pqNaviLiveStreetFrame = 0;
+uint8_t pqNaviLiveStreetFrameCount = 0;
+uint8_t pqNaviLiveStreetData[16][8] = {};
+uint8_t pqNaviLiveStreetLen[16] = {};
+
+
+
+void pqAudioAcceptText(const char *txt, const char *source) {
+    if (!txt || !*txt) return;
+    char cleaned[24] = {};
+    size_t w=0;
+    for (size_t i=0;txt[i] && w<sizeof(cleaned)-1;i++) {
+        const unsigned char c=(unsigned char)txt[i];
+        if(c >= 0x20 && c <= 0x7e) cleaned[w++]=(char)c;
+    }
+    while(w && cleaned[w-1]==' ') cleaned[--w]='\0';
+    if(w<2) {++pqAudioAsciiIgnored; return;}
+    // Never replace a complete structured media title with an unrelated ASCII label.
+    // Never block source-title reception merely because old metadata was received.
+    // The structured triplet parser will take precedence when it arrives.
+    if (pqAudioHasMetadata && strcmp(cleaned,pqAudioLiveStation)==0) {
+        ++pqAudioSourceIgnored; return;
+    }
+    if (pqAudioLoadingQueued && millis()-pqAudioLiveLastTxMs < 1200UL) { ++pqAudioSourceIgnored; return; }
+    // Existing structured radio station remains preferred whenever recently received;
+    // otherwise use the MQB segmented text transport (radio/media).
+    if(strcmp(cleaned,pqAudioLiveStation)!=0) {
+        strncpy(pqAudioLiveStation,cleaned,sizeof(pqAudioLiveStation)-1);
+        pqAudioLoadingQueued=false;
+        pqAudioArtist[0]='\0'; pqAudioAlbum[0]='\0';
+        pqAudioHasValidTitle=true; pqAudioHasMetadata=false;
+        pqAudioLiveStation[sizeof(pqAudioLiveStation)-1]='\0';
+        pqAudioLivePending=true;
+        pqAudioLiveDueMs=millis()+400UL;
+        ++pqAudioAsciiAccepted;
+        Serial.printf("[PQ AUDIO SOURCE] %s='%s' pending=1\n",source,cleaned);
+    }
+}
+
+void pqAudioCompleteAscii(uint32_t canId, uint8_t channel, uint8_t index) {
+    if (pqMqbTextLength) {
+        pqMqbTextBuffer[pqMqbTextLength]='\0';
+        // Only the observed media title slot (channel 0x4C, index 0x55).
+        // PHONE/TEXT and all other slots can contain paired Bluetooth device names.
+        if ((canId==0x17333111UL || canId==0x17333110UL) &&
+            channel==0x4C && index==0x55)
+            pqAudioAcceptText(pqMqbTextBuffer,"MEDIA_TITLE_4C55");
+        else ++pqAudioSourceIgnored;
+    }
+    pqMqbTextLength=0;
+}
+
+
 
 // PQ 0x527, index 5: (raw-100)/2 Celsius, confirmed in MFA logs.
 bool pqOutsideFollow = true;
@@ -181,9 +383,10 @@ uint32_t pqOutsideCount = 0;
 const uint32_t PQ_OUTSIDE_TIMEOUT_MS = 5000UL;
 
 void tracePqBap(uint16_t id, uint8_t dlc, const uint8_t *b, bool tx) {
-    if (!pqBapTraceEnabled || !b || !dlc) return;
+    if (!b || !dlc) return;
     if (id != 0x66C && id != 0x66F && id != 0x67C && id != 0x67D) return;
     if (tx) ++pqBapTxCounter; else ++pqBapRxCounter;
+    if (!pqBapTraceEnabled) return;
     uint8_t h=b[0];
     const bool segmentedStart = ((h & 0xF0)==0x80 || (h & 0xF0)==0x90 ||
                                  (h & 0xF0)==0xA0 || (h & 0xF0)==0xB0);
@@ -221,6 +424,7 @@ static constexpr uint8_t PQ_BAP_REPLY_CAPACITY=12;
 struct PqBapReply { uint16_t id; uint8_t dlc; uint8_t d[8]; uint32_t due; };
 PqBapReply pqBapReplyQueue[PQ_BAP_REPLY_CAPACITY];
 uint8_t pqBapReplyHead=0, pqBapReplyTail=0, pqBapReplyCount=0;
+void observePqPhoneOemMenu(uint16_t id,uint8_t len,const uint8_t *b);
 void queuePqBapConfigReply(uint16_t id,uint8_t dlc,const uint8_t *b);
 void updatePqBapReplies();
 void sendPqRadioSetup(bool verbose);
@@ -562,8 +766,8 @@ byte asciiPrintedLength = 0;
 // For this capture that maps cleanly to Title / Artist / Album.
 bool mediaMetadataEnabled = true;
 bool mediaMessageActive = false;
-byte mediaBuffer[56];
-byte mediaBufferLength = 0;
+byte mediaBuffer[224];
+uint16_t mediaBufferLength = 0;
 byte mediaExpectedSequence = 0;
 unsigned long mediaLastFrameMs = 0;
 
@@ -630,20 +834,34 @@ byte lastVolumeAck = 0;
 // This bench implementation can answer with:
 //   "MQB-PQ-BRIDGE"
 //
-// IMPORTANT:
-// This firmware currently has only one CAN interface. Therefore it cannot
-// suppress the real MIB response when the MIB is connected to the same bus.
-// Keep this feature OFF when benching with the real MIB on the same bus.
-//
-// In the future dual-CAN bridge version this same handler should be used on
-// the PQ-facing side while DID F197 from the MIB-facing side is filtered.
+// Current dual-CAN setup: spoof DID F197 only on the PQ-facing MCP2515.
+// The F197 request is NOT forwarded to the real MIB, preventing duplicate
+// replies. All other standard 0x700..0x7FF diagnostic CAN frames pass through.
+// This is CAN-frame transparency, NOT gateway address translation for all ECUs.
 //
 
 static constexpr unsigned long VCDS_5F_REQUEST_ID  = 0x773UL;
 static constexpr unsigned long VCDS_5F_RESPONSE_ID = 0x7DDUL;
 
-bool diagIdentitySpoofEnabled = false;
+bool diagIdentitySpoofEnabled = true; // Enabled by default for PQ-side DID F197 only
 bool diagF197AwaitingFlowControl = false;
+// Diagnostic-only CAN forwarding; ordinary PQ/MQB vehicle traffic is NOT bridged.
+bool diagBridgeEnabled = true;
+uint32_t diagBridgePqToMqb = 0, diagBridgeMqbToPq = 0;
+uint32_t diagBridgeTxErrors = 0, diagBridgeSuppressed = 0;
+uint32_t diagF197SuppressUntilMs = 0;
+// Standard 11-bit UDS/ISO-TP diagnostic range. 29-bit normal-fixed UDS
+// ID handling can be added after its routing is validated on both buses.
+static bool isDiagCanId(uint32_t id, bool extended) {
+    return !extended && id >= 0x700UL && id <= 0x7FFUL;
+}
+static bool isF197Read(const uint8_t *p, uint8_t n) {
+    return n >= 4 && p[0] == 0x03 && p[1] == 0x22 && p[2] == 0xF1 && p[3] == 0x97;
+}
+static bool isIsoTpFlowControl(const uint8_t *p, uint8_t n) {
+    return n > 0 && (p[0] & 0xF0) == 0x30;
+}
+
 
 // F197 contains 13 ASCII characters in this test response.
 static const char DIAG_COMPONENT_NAME[14] = "MQB-PQ-BRIDGE";
@@ -706,8 +924,8 @@ struct BapLongMessageCapture
     // a 0x9x/Dx transfer is in progress. Mixing both corrupts text payloads.
     byte continuationFamily;
 
-    byte buffer[96];
-    byte length;
+    byte buffer[224];
+    uint16_t length;
     unsigned long lastFrameMs;
 };
 
@@ -787,6 +1005,8 @@ void updateDiagnose01(CanMessage &message);
 void updateEinheiten01(CanMessage &message);
 void updateBCM01(CanMessage &message);
 void updateKombi01(CanMessage &message);
+bool mqbTempQualityTestEnabled = true;
+
 void updateKombi02(CanMessage &message);
 
 void sendMessages();
@@ -1162,6 +1382,7 @@ void initPqCan()
     pqCan.setNormalMode();
     pqTxEnabled = true;
     Serial.println(F("[PQ] CAN A 100kbps NORMAL (PQ TX automatically enabled)"));
+    Serial.println(F("[DIAG] Diagnostic bridge ON (11-bit 0x700..0x7FF); F197 spoof ON on PQ"));
 }
 
 void setPqTx(bool enabled)
@@ -1278,6 +1499,186 @@ void updatePqRadioReplay() {
     }
 }
 
+// Experimental OEM function-list responses captured with the original PQ radio
+// 2026-10-26, log 131346. Only one segmented transfer is sent at a time.
+// Controlled independently from existing configuration replies and boot replay.
+// Opt-in Passat cluster BAP session experiment. NOT a diagnosed telephone ECU.
+// RX handler only queues a response; loop owns CAN writes.
+// v0.5.9.26: Passive KiSim/Novero cluster-side BAP transaction inspector.
+// By default OFF: no additional traffic is emitted. KiSim is the CONSUMER,
+// so requests seen there must never be blindly transmitted as provider data.
+bool pqPhoneTraceEnabled = false;
+uint32_t pqPhoneTraceRx = 0, pqPhoneTraceLong = 0;
+uint32_t pqPhoneTraceFunctionCount[64] = {};
+uint32_t pqPhoneTraceLastMs = 0;
+uint8_t pqPhoneTraceLastFn = 0xFF;
+void tracePqPhoneConsumer(uint16_t id, uint8_t len, const uint8_t *d) {
+  if(!pqPhoneTraceEnabled || id!=0x67C || !d || len<2) return;
+  const uint8_t kind=d[0]&0xC0;
+  if(kind==0xC0) {
+    Serial.printf("[PQ PHONE KI RX CONT] t=%lu seq=%02X len=%u data=",(unsigned long)millis(),d[0],(unsigned)len);
+    for(uint8_t i=1;i<len;i++) Serial.printf("%02X%s",d[i],i+1<len?" ":"\n");
+    return;
+  }
+  const uint8_t off=(kind==0x80 && len>=4)?2:0;
+  if(len<off+2) return;
+  const uint8_t h0=d[off],h1=d[off+1];
+  const uint8_t lsg=((h0&15)<<2)|(h1>>6);
+  if(lsg!=0x2B) return;
+  const uint8_t op=(h0>>4)&7, fn=h1&63;
+  ++pqPhoneTraceRx;
+  if(kind==0x80) ++pqPhoneTraceLong;
+  ++pqPhoneTraceFunctionCount[fn];
+  const uint32_t now=millis();
+  Serial.printf("[PQ PHONE KI RX] t=%lu delta=%lu op=%u fct=%02X %s len=%u raw=",(unsigned long)now,
+     (unsigned long)(pqPhoneTraceLastMs?now-pqPhoneTraceLastMs:0),op,fn,kind==0x80?"LONG":"SHORT",(unsigned)len);
+  for(uint8_t i=0;i<len;i++) Serial.printf("%02X%s",d[i],i+1<len?" ":"\n");
+  pqPhoneTraceLastFn=fn; pqPhoneTraceLastMs=now;
+}
+bool pqPhoneSessionEnabled = false;
+uint8_t pqPhoneSessionPending = 0;
+uint32_t pqPhoneSessionRequestCount=0, pqPhoneSessionResponseCount=0, pqPhoneSessionTxErrors=0;
+uint32_t pqPhoneSessionNextMs=0, pqPhoneSessionLastHeartbeatMs=0;
+uint8_t pqPhoneSessionListStep=0;
+uint8_t pqPhoneSessionC1Step=0; // 0=idle, 1..7=OEM C1 segments
+void queuePqPhoneSessionRequest(uint16_t id,uint8_t len,const uint8_t *d) {
+  if(!pqPhoneSessionEnabled || id!=0x67C || len<2) return;
+  // PQ secondary display LSG 0x2B: 1A C2 config, 1A C3 function list,
+  // 1A C4 heartbeat, 0A D7 01 request observed in Passat trace.
+  if(d[0]==0x1A && (d[1]==0xC2 || d[1]==0xC3 || d[1]==0xC4)) {
+    pqPhoneSessionPending |= (d[1]==0xC2 ? 1 : (d[1]==0xC3 ? 2 : 4));
+    ++pqPhoneSessionRequestCount;
+  } else if(d[0]==0x0A && d[1]==0xD7) {
+    pqPhoneSessionPending |= 8;
+    ++pqPhoneSessionRequestCount;
+  } else if(d[0]==0x1A && d[1]==0xC1) {
+    // OEM ignition capture: GetAll request 1A C1 -> 4A C1 segmented response.
+    pqPhoneSessionPending |= 0x10;
+    ++pqPhoneSessionRequestCount;
+    Serial.printf("[PQ PHONE KI GETALL] C1 requested t=%lu; queued OEM 7-frame reply\n",(unsigned long)millis());
+    return;
+  }
+  if(pqPhoneSessionPending && (pqPhoneSessionRequestCount<=12 || pqPhoneSessionRequestCount%30==0))
+    Serial.printf("[PQ PHONE SESSION RX] id=67C b=%02X %02X pending=%02X count=%lu\n",d[0],d[1],pqPhoneSessionPending,(unsigned long)pqPhoneSessionRequestCount);
+}
+bool pqMusicFunctionReplayEnabled = true;
+uint8_t pqMusicPendingMask = 0;
+int8_t pqMusicActiveGroup = -1;
+uint8_t pqMusicFrameIndex = 0;
+uint32_t pqMusicNextMs = 0;
+uint32_t pqMusicLastReqMs[3] = {};
+uint32_t pqMusicSent = 0, pqMusicFailed = 0;
+// Auto replay once per real ignition ON, after the original 32-frame radio boot.
+bool pqMusicAutoReplayEnabled = true;
+bool pqMusicAutoPending = false;
+uint32_t pqMusicAutoDueMs = 0;
+uint32_t pqMusicAutoRuns = 0;
+struct PqMusicFrame { uint8_t len; uint8_t bytes[8]; };
+// Groups: 0=Audio 0x66F (1A C1), 1=Radio 0x66C (1C 41),
+// 2=Navigation 0x67D (1C 81). Every frame is verbatim from the original capture.
+static const PqMusicFrame pqMusicAudio[] = {
+ {8,{0x80,0x2C,0x4A,0xC1,0x03,0x00,0x2B,0x00}},
+ {8,{0xC0,0x03,0x01,0x08,0x00,0x78,0x01,0xFF}},
+ {8,{0xC1,0x00,0x00,0x00,0x00,0x00,0x0A,0x00}},
+ {8,{0xC2,0x00,0x01,0x01,0x00,0x08,0x00,0x00}},
+ {8,{0xC3,0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
+ {8,{0xC4,0x00,0x00,0x00,0x00,0xFF,0xFF,0x01}},
+ {6,{0xC5,0x01,0x00,0x00,0x00,0x01}}
+};
+static const PqMusicFrame pqMusicRadio[] = {
+ {8,{0x80,0x2D,0x4C,0x41,0x03,0x00,0x31,0x00}},
+ {8,{0xC0,0x03,0x01,0x08,0x00,0x38,0x03,0xFF}},
+ {8,{0xC1,0xBD,0x00,0x00,0x00,0x00,0x0A,0x1E}},
+ {8,{0xC2,0x00,0x00,0x00,0x00,0x00,0x01,0x00}},
+ {8,{0xC3,0x00,0x00,0x00,0x00,0x00,0x06,0x00}},
+ {8,{0xC4,0x00,0x00,0x00,0x00,0xFF,0xFF,0x00}},
+ {7,{0xC5,0x02,0x00,0x00,0x00,0x16,0x00}}
+};
+static const PqMusicFrame pqMusicNavi[] = {
+ {8,{0x80,0x32,0x4C,0x81,0x03,0x00,0x32,0x00}},
+ {8,{0xC0,0x03,0x00,0x08,0x00,0x38,0x01,0xFE}},
+ {8,{0xC1,0x00,0x00,0x00,0x00,0x00,0x0A,0x03}},
+ {8,{0xC2,0x00,0x00,0x00,0x00,0x07,0x00,0xFF}},
+ {8,{0xC3,0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x01}},
+ {8,{0xC4,0x00,0x00,0x01,0x00,0x00,0x0B,0x00}},
+ {8,{0xC5,0xFF,0xFF,0xFF,0xFF,0xFF,0xF0,0x00}},
+ {5,{0xC6,0x00,0x00,0x00,0x00}}
+};
+void queuePqMusicFunctionReplay(uint16_t id,uint8_t len,const uint8_t *d) {
+ if (!pqMusicFunctionReplayEnabled || !pqTxEnabled || !pqMediaEnabled ||
+     !pqRadioReplayEnabled || !simulateGatewayEnabled || id!=0x67C || len!=2) return;
+ int8_t group = -1;
+ if(d[0]==0x1A && d[1]==0xC1) group=0;
+ if(d[0]==0x1C && d[1]==0x41) group=1;
+ if(d[0]==0x1C && d[1]==0x81) group=2;
+ if(group<0 || (pqPhoneSessionEnabled && group==0)) return;
+ uint32_t now=millis();
+ if(pqMusicLastReqMs[group] && now-pqMusicLastReqMs[group]<700UL) return;
+ pqMusicLastReqMs[group]=now;
+ pqMusicPendingMask |= (1U << group);
+ if(pqBapTraceEnabled) Serial.printf("[PQ MUSIC] queued FunctionList group=%d\n",group);
+}
+uint32_t pqPhoneScreenProtectionUntilMs=0; // temporary 66F-only collision guard
+void updatePqMusicFunctionReplay() {
+ // Wait for the radio's OEM boot frames; schedule all three LSG function lists
+ // exactly once per ignition cycle without depending on the cluster's requests.
+ if (pqMusicAutoPending && pqMusicAutoReplayEnabled &&
+     simulateGatewayEnabled && !pqRadioBootActive &&
+     !pqMediaPending && (int32_t)(millis()-pqMusicAutoDueMs)>=0) {
+   pqMusicPendingMask |= (pqPhoneSessionEnabled ? 0x06 : 0x07);
+   pqMusicAutoPending=false;
+   ++pqMusicAutoRuns;
+   Serial.printf("[PQ MUSIC AUTO] boot complete: queued 66F/66C/67D lists run=%lu\n",(unsigned long)pqMusicAutoRuns);
+ }
+ if (!pqMusicFunctionReplayEnabled || !pqTxEnabled || !pqMediaEnabled ||
+     !pqRadioReplayEnabled || !simulateGatewayEnabled) {
+   pqMusicPendingMask=0; pqMusicActiveGroup=-1; return;
+ }
+ if(pqPhoneSessionEnabled) pqMusicPendingMask &= ~0x01; // preserve Radio+Navi initialization
+ if(pqRadioBootActive || pqMediaPending || pqBapReplyCount) return;
+ uint32_t now=millis();
+ if(pqMusicActiveGroup<0) {
+   if(!pqMusicPendingMask) return;
+   for(uint8_t i=0;i<3;i++) if(pqMusicPendingMask&(1U<<i)) {
+     // Do not replay the 0x66F boot FunctionList on top of a displayed Phone screen.
+     // Other groups (0x66C audio and 0x67D navigation) remain schedulable.
+     if(i==0 && (int32_t)(now-pqPhoneScreenProtectionUntilMs)<0) continue;
+     pqMusicActiveGroup=i; pqMusicPendingMask &= ~(1U<<i);
+     pqMusicFrameIndex=0; pqMusicNextMs=now; break;
+   }
+ }
+ if((int32_t)(now-pqMusicNextMs)<0) return;
+ const PqMusicFrame *frames;
+ uint8_t count; uint16_t txId;
+ if(pqMusicActiveGroup==0) { frames=pqMusicAudio; count=sizeof(pqMusicAudio)/sizeof(pqMusicAudio[0]);txId=0x66F; }
+ else if(pqMusicActiveGroup==1) { frames=pqMusicRadio; count=sizeof(pqMusicRadio)/sizeof(pqMusicRadio[0]);txId=0x66C; }
+ else { frames=pqMusicNavi; count=sizeof(pqMusicNavi)/sizeof(pqMusicNavi[0]);txId=0x67D; }
+ const PqMusicFrame &f=frames[pqMusicFrameIndex];
+ if(!sendPqFrame(txId,f.len,f.bytes)) { ++pqMusicFailed; if(autoDiagEnabled && (pqMusicFailed==1 || pqMusicFailed%10==0)) Serial.printf("[AUTO MUSIC ERROR] t=%lu id=%03X group=%d seg=%u failures=%lu\n",(unsigned long)now,txId,pqMusicActiveGroup,pqMusicFrameIndex+1,(unsigned long)pqMusicFailed); pqMusicNextMs=now+30; return; }
+ ++pqMusicSent;
+ if(pqBapTraceEnabled || autoDiagEnabled) Serial.printf("[PQ MUSIC TX] t=%lu id=%03X group=%d segment=%u/%u\n",(unsigned long)now,txId,pqMusicActiveGroup,pqMusicFrameIndex+1,count);
+ ++pqMusicFrameIndex; pqMusicNextMs=now+20;
+ if(pqMusicFrameIndex>=count) pqMusicActiveGroup=-1;
+}
+
+void updateAutoDiagnostics() {
+ if(!autoDiagEnabled) return;
+ uint32_t now=millis();
+ if(now-autoDiagLastSummaryMs<10000UL) return;
+ autoDiagLastSummaryMs=now;
+ Serial.printf("[AUTO DIAG] t=%lu gateway=%u musicRuns=%lu musicActive=%d pending=%02X musicTX=%lu (+%lu) musicErr=%lu (+%lu) temp6B7TXok=%lu (+%lu) temp6B7TXfail=%lu (+%lu) pqBapRX=%lu pqBapTX=%lu\n",
+  (unsigned long)now,(unsigned)simulateGatewayEnabled,(unsigned long)pqMusicAutoRuns,(int)pqMusicActiveGroup,
+  (unsigned)pqMusicPendingMask,(unsigned long)pqMusicSent,(unsigned long)(pqMusicSent-autoDiagLastMusicSent),
+  (unsigned long)pqMusicFailed,(unsigned long)(pqMusicFailed-autoDiagLastMusicFailed),
+  (unsigned long)autoDiagMqbTempOk,(unsigned long)(autoDiagMqbTempOk-autoDiagLastMqbTempOk),
+  (unsigned long)autoDiagMqbTempFail,(unsigned long)(autoDiagMqbTempFail-autoDiagLastMqbTempFail),
+  (unsigned long)pqBapRxCounter,(unsigned long)pqBapTxCounter);
+ autoDiagLastMusicSent=pqMusicSent;
+ autoDiagLastMusicFailed=pqMusicFailed;
+ autoDiagLastMqbTempOk=autoDiagMqbTempOk;
+ autoDiagLastMqbTempFail=autoDiagMqbTempFail;
+}
+
 // No CAN writes in MCP2515 RX callback. Each queued packet is sent by loop().
 void queuePqBapConfigReply(uint16_t id,uint8_t dlc,const uint8_t *b) {
     if (!pqBapReplyEnabled || !pqRadioReplayEnabled || !pqTxEnabled ||
@@ -1328,19 +1729,99 @@ void applyPqIgnition(bool on)
     pqIgnitionState = on;
     if (!on) { pqCrankHoldUntilMs = 0; pqOffCandidateSinceMs = 0; }
     Serial.printf("[PQ] IGNITION %s -> MQB gateway %s\n", on ? "ON" : "OFF", on ? "START" : "SHUTDOWN");
-    if (!on) { pqBapReplyCount=0; pqBapReplyHead=pqBapReplyTail=0; }
+    if (!on) {
+        pqBapReplyCount=0; pqBapReplyHead=pqBapReplyTail=0;
+        pqMusicAutoPending=false;
+        pqMusicPendingMask=0; pqMusicActiveGroup=-1;
+        pqTextTestPending=false;
+        pqAudioLivePending=false;
+        pqAudioLiveLastSent[0]='\0';
+        pqAudioLastArtist[0]='\0'; pqAudioLastAlbum[0]='\0';
+        pqAudioLiveStation[0]='\0';
+        pqAudioArtist[0]='\0'; pqAudioAlbum[0]='\0';
+        pqAudioHasMetadata=false; pqAudioHasValidTitle=false; pqAudioLoadingQueued=false; pqAudioTitleCandidate[0]='\0'; pqAudioCandidateDueMs=0; pqAudioFullMetadataRxMs=0; pqAudioIgnitionOnMs=0; pqAudioLastRecoveryMs=0; pqAudioRecoveryAttempts=0;
+        pqMqbTextLength=0;
+        pqNaviLiveStreetFrameCount=0;
+        pqNaviLiveStreetDueMs=0;
+        pqMqbCurrentStreet[0]='\0'; pqMqbNextStreet[0]='\0';
+        pqNaviHeadingValid=false;
+        pqNaviRecoveryPending=false;
+        pqNaviRepeatedRequests=0;
+    } else {
+        pqAudioIgnitionOnMs=millis();
+        pqAudioLastRecoveryMs=0;
+        pqAudioRecoveryAttempts=0;
+    }
+    if(on && pqMusicAutoReplayEnabled) {
+        pqMusicAutoPending=true;
+        // The boot replay lasts ~800 ms, and the MFA may need time to initialise.
+        pqMusicAutoDueMs=millis()+1300UL;
+        Serial.println(F("[PQ MUSIC AUTO] scheduled for after PQ radio boot"));
+    }
+    if(on && pqAudioLiveEnabled && !pqAudioHasMetadata) {
+        strncpy(pqAudioLiveStation,"LOADING MEDIA",sizeof(pqAudioLiveStation)-1);
+        strncpy(pqAudioArtist,"MIBridge",sizeof(pqAudioArtist)-1);
+        pqAudioAlbum[0]='\0';
+        pqAudioLiveLastSent[0]='\0';
+        pqAudioLivePending=true; pqAudioLoadingQueued=true;
+        pqAudioLiveDueMs=millis()+250UL;
+        Serial.println(F("[PQ AUDIO BOOT] LOADING MEDIA / MIBridge queued"));
+    }
+    if(on && pqTextTestEnabled) { pqTextTestPending=true; pqTextTestDueMs=millis()+3500UL; }
     if (pqAutoIgnition) setGatewaySimulation(on);
+}
+
+// PQ tester -> MQB headunit, preserving ID, DLC, and ISO-TP bytes.
+// Intentional narrow filtering avoids replaying ordinary platform traffic.
+void forwardPqDiagnostic(const struct can_frame &f) {
+    if (!diagBridgeEnabled) return;
+    const bool ext = (f.can_id & CAN_EFF_FLAG) != 0;
+    const uint32_t id = f.can_id & (ext ? CAN_EFF_MASK : CAN_SFF_MASK);
+    if (!isDiagCanId(id, ext) || f.can_dlc > 8) return;
+    if (diagIdentitySpoofEnabled && id == VCDS_5F_REQUEST_ID) {
+        if (isF197Read(f.data, f.can_dlc)) {
+            processDiagnosticSpoof(id, false, f.can_dlc, f.data);
+            diagF197SuppressUntilMs = millis() + 1500UL;
+            ++diagBridgeSuppressed;
+            return; // F197 answered on PQ; do not also ask real 5F.
+        }
+        if (diagF197AwaitingFlowControl && isIsoTpFlowControl(f.data, f.can_dlc)) {
+            processDiagnosticSpoof(id, false, f.can_dlc, f.data);
+            ++diagBridgeSuppressed;
+            return;
+        }
+    }
+    if (sendRawCan(id, false, f.can_dlc, f.data)) ++diagBridgePqToMqb;
+    else ++diagBridgeTxErrors;
+}
+
+// MQB ECU -> PQ tester; never loop the bridge's own locally generated MQB TX.
+void forwardMqbDiagnostic(uint32_t id, bool extended, uint8_t n, const uint8_t *p) {
+    if (!diagBridgeEnabled || !isDiagCanId(id, extended) || n > 8) return;
+    if (diagIdentitySpoofEnabled && id == VCDS_5F_RESPONSE_ID &&
+        (int32_t)(millis() - diagF197SuppressUntilMs) < 0) {
+        ++diagBridgeSuppressed;
+        return; // Avoid conflicting real 5F response during local spoof.
+    }
+    if (sendPqFrame((uint16_t)id, n, p)) ++diagBridgeMqbToPq;
+    else ++diagBridgeTxErrors;
 }
 
 void onPqFrame(const struct can_frame &f)
 {
-    if (f.can_id & CAN_EFF_FLAG) return;
+    if (f.can_id & CAN_EFF_FLAG) return; // Extended diagnostics not yet routed.
     const uint16_t id = f.can_id & CAN_SFF_MASK;
     const uint8_t *b = f.data;
     const unsigned long now = millis();
     ++pqRxCount;
+    forwardPqDiagnostic(f);
     tracePqBap(id, f.can_dlc, b, false);
-    queuePqBapConfigReply(id,f.can_dlc,b);
+    pqBapDecodeRequest(id, f.can_dlc, b);
+    tracePqPhoneConsumer(id,f.can_dlc,b);
+    observePqPhoneOemMenu(id,f.can_dlc,b);
+    queuePqPhoneSessionRequest(id,f.can_dlc,b);
+    if(!pqPhoneSessionEnabled) queuePqBapConfigReply(id,f.can_dlc,b);
+    queuePqMusicFunctionReplay(id,f.can_dlc,b);
     if (id == 0x527 && f.can_dlc >= 6 && pqOutsideFollow) {
         // Validated PQ -> MQB: both use scale 0.5C and offset -50C in the
         // target 0x6B7 field. Therefore raw 0x527[5] can be decoded directly.
@@ -1357,26 +1838,33 @@ void onPqFrame(const struct can_frame &f)
         }
     }
 
-    // PQ terminal source: 0x531 byte0 bit0, observed on real PQ recordings:
-    // IGNITION ON: 01; terminal transition/cranking: C1 (bit0 still ON);
-    // genuine IGNITION OFF: 00. 0x470 is a lighting-related status and
-    // may remain 40/43 after ignition OFF, so it MUST NOT drive ignition.
+    // PQ terminal source 0x531: verified in user's Polo logs, lighting only
+    // produces 0xC1 while real ignition produces 0x01/0x03. Actual cranking
+    // has NOT yet been captured. Hold accepted ON during short transitions.
+    // PQ 0x470 is lighting/dimming only, never an ignition source.
     if (id == 0x531 && f.can_dlc >= 1) {
         pqLast531 = now;
-        const bool terminalActive = (b[0] & 0x01) != 0;
+        pqLast531Raw = b[0];
+        // Measured PQ25 0x531: 0x00=ignition off, 0xC1=lighting/wake
+        // WITHOUT ignition, 0x01/0x03=genuine ignition on.  Bit 0 alone
+        // incorrectly turns on the MIB2 when the light switch is operated.
+        const bool onCandidate = ((b[0] & 0x01) != 0) && ((b[0] & 0x80) == 0);
+        const bool offCandidate = b[0] == 0x00;
+        const bool lightOrTransition = ((b[0] & 0x80) != 0);
         static uint8_t last531Byte = 0xFF;
         if (b[0] != last531Byte) {
-            Serial.printf("[PQ TERM] 531[0]=0x%02X T15(bit0)=%u transition(bit7)=%u\n",
-                b[0], (unsigned)terminalActive, (unsigned)((b[0] & 0x80) != 0));
+            Serial.printf("[PQ TERM] 531[0]=0x%02X onCandidate=%u offCandidate=%u lightingOrTransition=%u acceptedIgnition=%u\n",
+                b[0], (unsigned)onCandidate, (unsigned)offCandidate,
+                (unsigned)lightOrTransition, (unsigned)pqIgnitionState);
             last531Byte = b[0];
         }
-        if (terminalActive) {
+        if (onCandidate) {
             pqOnVotes = min((int)pqOnVotes+1, 5);
             pqOffVotes = 0;
             pqOffCandidateSinceMs = 0;
-            if (b[0] & 0x80) pqCrankHoldUntilMs = now + PQ_CRANK_HOLD_MS;
-            if (pqOnVotes >= 3) applyPqIgnition(true);
-        } else {
+            pqCrankHoldUntilMs = 0;
+            if (pqOnVotes >= PQ_IGNITION_ON_CONFIRM_FRAMES) applyPqIgnition(true);
+        } else if (offCandidate) {
             pqOnVotes = 0;
             pqOffVotes = min((int)pqOffVotes+1, 5);
             if (!pqOffCandidateSinceMs) pqOffCandidateSinceMs = now;
@@ -1384,6 +1872,15 @@ void onPqFrame(const struct can_frame &f)
                 ((int32_t)(now - pqCrankHoldUntilMs) < 0);
             if (pqOffVotes >= 3 && now - pqOffCandidateSinceMs >= PQ_OFF_CONFIRM_MS && !crankGuard)
                 applyPqIgnition(false);
+        } else {
+            // C1 lighting-only MUST NOT generate ignition votes. While already
+            // running, treat bit7 as a terminal transition and keep the 5F
+            // awake through short crank-related or switch-related interruptions.
+            pqOnVotes = 0;
+            pqOffVotes = 0;
+            pqOffCandidateSinceMs = 0;
+            if (lightOrTransition && pqIgnitionKnown && pqIgnitionState)
+                pqCrankHoldUntilMs = now + PQ_CRANK_HOLD_MS;
         }
         return;
     }
@@ -1407,6 +1904,15 @@ void onPqFrame(const struct can_frame &f)
         // Illumination from measured byte2; raw value, not percentages.
         if (b[2] != pqLightRaw) {
             pqLightRaw = b[2];
+            // Diagnostic only: correlate lighting with real terminal signal.
+            // Do NOT infer terminal 15 from 0x470 and do NOT create a gateway wake here.
+            if (!pqIgnitionState || !pqIgnitionKnown) {
+                ++pqLightWakeEvents;
+                Serial.printf("[PQ WAKE DIAG] light changed while ignition %s: 470[2]=%02X last531=%02X age531=%lu gateway=%u count=%lu\n",
+                    pqIgnitionKnown ? "OFF" : "UNKNOWN", (unsigned)pqLightRaw, (unsigned)pqLast531Raw,
+                    (unsigned long)(pqLast531 ? now-pqLast531 : 0), (unsigned)simulateGatewayEnabled,
+                    (unsigned long)pqLightWakeEvents);
+            }
             // Do not let late 0x470 lighting frames reactivate 58xs/58xt
             // during the shutdown grace window.
             if (!mibShutdownPending && simulateGatewayEnabled && pqIgnitionKnown && pqIgnitionState) applyPqLighting();
@@ -1994,17 +2500,19 @@ void updateMibShutdown()
     if ((uint32_t)(millis() - mibShutdownStartedMs) < MIB_SHUTDOWN_GRACE_MS) return;
     mibShutdownPending = false;
     setIgnitionOff(); // Terminal S -> OFF, remainder already OFF
-    // Send final lamp-OFF even if the PQ switch is still at parking/headlight ON.
-    // 58xd=0 as well, after the one-second visual grace period.
-    lighting.dimming58xd = 0;
+    // Keep display brightness unchanged when Terminal S finally turns OFF.
+    // Only button illumination (58xs/58xt) must be zero. Sending an all-zero
+    // 0x5F0 caused the MIB2 panel to dim on ignition OFF in v0.5.9.13.
     lighting.dimming58xs = 0;
     lighting.dimming58xt = 0;
     lighting.nightDesign = false;
-    const uint8_t finalDimmingOff[8] = {};
-    const bool finalDimmingOk = sendRawCan(0x5F0, false, 8, finalDimmingOff);
-    Serial.printf("[MQB] Final 0x5F0 all OFF, ignition=%u lightRaw=%02X TX=%s\n",
-                  (unsigned)(pqIgnitionKnown && pqIgnitionState), pqLightRaw,
-                  finalDimmingOk ? "OK" : "FAILED");
+    uint8_t finalDimming[8] = {};
+    finalDimming[0] = lighting.dimming58xd;  // Preserve last day/night brightness
+    finalDimming[3] = lighting.photoSensor & 0xFF;
+    finalDimming[4] = (lighting.photoSensor >> 8) & 0xFF;
+    const bool finalDimmingOk = sendRawCan(0x5F0, false, 8, finalDimming);
+    Serial.printf("[MQB] Final 0x5F0 display-preserved 58xd=%u 58xs=0 58xt=0 TX=%s\n",
+                  (unsigned)lighting.dimming58xd, finalDimmingOk ? "OK" : "FAILED");
     // Send the final OFF frames before ending the traffic scheduler.
     sendGatewayShutdownBurst();
     simulateGatewayEnabled = false;
@@ -2105,13 +2613,14 @@ void setup()
 
     Serial.println();
     Serial.println(F("======================================"));
-    Serial.println(F("VAGbit MIBridge v0.5.7.6 PQ BAP + Ignition-Gated Lighting"));
+    Serial.println(F("VAGbit MIBridge v0.5.9.29 OEM Phone Screen State Machine"));
     Serial.println(F("ESP32-S3 / internal TWAI"));
     Serial.println(F("======================================"));
     Serial.println();
 
     initCan();
     initPqCan();
+    Serial.println(F("[AUTO DIAG] ON: music TX per segment, MQB 6B7 every 1s, 10s summary. Full PQ monitor OFF."));
 #if !MIBRIDGE_DEV_COM_ONLY
     initNetwork();
     initWebUi();
@@ -2149,6 +2658,7 @@ void setup()
 
     printState();
     printHelp();
+    Serial.println(F("[MFA 0.5.9.17] pqstate ON; Audio live ON; Navi props ON; pqaudio test manual"));
 
     Serial.println();
 
@@ -2160,12 +2670,592 @@ void setup()
     }
 }
 
+// v0.5.8.1: live PQ BAP state messages from the original Discover Media.
+// Unlike FunctionList startup replays these run periodically while the radio is active.
+// Experimental; disable with `pqstate off`. Never use with the original radio attached.
+struct PqOemStateFrame { uint16_t id; uint8_t dlc; uint8_t d[8]; };
+static const PqOemStateFrame pqOemStateFrames[] = {
+  {0x66F,4,{0x3A,0xD0,0x00,0x03}},
+  {0x66F,4,{0x3A,0xD1,0x01,0x00}},
+  {0x66F,8,{0x3A,0xD3,0xFF,0x00,0x00,0x00,0x00,0x00}},
+  {0x66F,3,{0x3A,0xD5,0x01}},
+  {0x66F,6,{0x3A,0xD6,0x01,0x00,0x00,0x00}},
+  {0x66F,3,{0x3A,0xD7,0x01}},
+  {0x66C,3,{0x3C,0x4E,0x1E}},
+  {0x66C,3,{0x3C,0x4F,0x00}},
+  {0x66C,6,{0x3C,0x50,0xFF,0x00,0x00,0x00}},
+  {0x66C,4,{0x3C,0x52,0x06,0x00}},
+  {0x66C,3,{0x3C,0x53,0x00}},
+  {0x66C,3,{0x3C,0x54,0x00}},
+  {0x66C,3,{0x3C,0x58,0x0A}},
+  {0x66C,3,{0x3C,0x5C,0x00}},
+  {0x66C,3,{0x3C,0x5D,0x03}},
+  {0x67D,3,{0x3C,0x8F,0x00}},
+  {0x67D,5,{0x3C,0x90,0x0A,0xD6,0x00}},
+  {0x67D,3,{0x3C,0x91,0x00}}
+};
+bool pqOemStateReplayEnabled = true; // recovered working MFA baseline: pqtext off + pqstate on
+uint32_t pqOemStateNextMs=0, pqOemStateSent=0, pqOemStateErrors=0;
+uint8_t pqOemStateIndex=0;
+void updatePqOemStateReplay() {
+  if (!pqOemStateReplayEnabled || !pqReady || !pqTxEnabled || !pqMediaEnabled ||
+      !pqRadioReplayEnabled || !simulateGatewayEnabled) return;
+  // Do not interleave segmented BAP transfers with the periodic state frames.
+  if (pqRadioBootActive || pqMediaPending || pqBapReplyCount ||
+      pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+  const uint32_t now=millis();
+  if ((int32_t)(now-pqOemStateNextMs)<0) return;
+  const PqOemStateFrame &f=pqOemStateFrames[pqOemStateIndex];
+  if (pqPhoneSessionEnabled && f.id == 0x66F) { pqOemStateIndex=(pqOemStateIndex+1)%(sizeof(pqOemStateFrames)/sizeof(pqOemStateFrames[0])); pqOemStateNextMs=now+550; return; }
+  if (sendPqFrame(f.id,f.dlc,f.d)) {
+    ++pqOemStateSent;
+    if (autoDiagEnabled && (pqOemStateSent<=5 || pqOemStateSent%60==0))
+      Serial.printf("[PQ STATE TX] id=%03X function=%02X sent=%lu\n",f.id,f.d[1],(unsigned long)pqOemStateSent);
+    pqOemStateIndex=(pqOemStateIndex+1)%(sizeof(pqOemStateFrames)/sizeof(pqOemStateFrames[0]));
+    pqOemStateNextMs=now+550;
+  } else { ++pqOemStateErrors; pqOemStateNextMs=now+250; }
+}
+
+void updatePqTextTest() {
+    if(!pqTextTestPending || !pqTextTestEnabled || !pqReady || !pqTxEnabled || !pqMediaEnabled || !simulateGatewayEnabled) return;
+    const uint32_t now=millis();
+    if((int32_t)(now-pqTextTestDueMs)<0 || pqRadioBootActive || pqMediaPending ||
+       pqBapReplyCount || pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+    static const byte test[]="VAGbit TEST";
+    static const byte artist[]="MIBridge";
+    static const byte album[]="AUDIO";
+    const uint32_t before=pqMediaRejectCount;
+    sendPqMediaText(test,sizeof(test)-1,artist,sizeof(artist)-1,album,sizeof(album)-1);
+    if(pqMediaPending && before==pqMediaRejectCount) {
+        pqTextTestPending=false;
+        ++pqTextTestAttempts;
+        Serial.printf("[PQ AUDIO KISIM] 0x66C Status fct=0x15 queued attempt=%lu (text payload experimental)\n",(unsigned long)pqTextTestAttempts);
+    } else pqTextTestDueMs=now+1000;
+}
+
+// Audio progressive display: title first (350 ms), later upgrade when MQB
+// full metadata arrives. Refresh currently displayed fields every 1800 ms
+// even if the song does not change. This is PQ retransmission, not an MQB poll.
+static constexpr uint32_t PQ_AUDIO_REFRESH_PERIOD_MS = 1800UL;
+static uint32_t pqAudioPeriodicRefreshCount = 0;
+// Called before the PQ Audio sender; give structured metadata 350ms to arrive.
+// Later valid title/artist/album updates always supersede the title-only fallback.
+void updatePqAudioTitleCandidate() {
+    if (!pqAudioTitleCandidate[0] || !pqAudioCandidateDueMs ||
+        (int32_t)(millis()-pqAudioCandidateDueMs)<0) return;
+    pqAudioCandidateDueMs=0;
+    if (!strcmp(pqAudioTitleCandidate,pqAudioLiveStation)) {
+        pqAudioTitleCandidate[0]='\0'; return;
+    }
+    strncpy(pqAudioLiveStation,pqAudioTitleCandidate,sizeof(pqAudioLiveStation)-1);
+    pqAudioLiveStation[sizeof(pqAudioLiveStation)-1]='\0';
+    // Discard artist/album from the PREVIOUS track rather than mislabel this one.
+    pqAudioArtist[0]='\0';
+    pqAudioAlbum[0]='\0';
+    pqAudioLoadingQueued=false;
+    pqAudioHasValidTitle=true; // A standalone title is not a full triplet.
+    pqAudioHasMetadata=false;
+    pqAudioLivePending=true;
+    pqAudioLiveDueMs=millis();
+    pqAudioTitleCandidate[0]='\0';
+    ++pqAudioCandidateApplied;
+    Serial.printf("[PQ AUDIO FALLBACK] title='%s' source=0x55 only; artist/album unavailable; update pending\n",pqAudioLiveStation);
+}
+
+void updatePqAudioLive() {
+    if(!pqAudioLiveEnabled || !pqAudioLiveStation[0] ||
+       !pqReady || !pqTxEnabled || !pqMediaEnabled || !simulateGatewayEnabled) return;
+    const uint32_t now=millis();
+    // Periodic retransmission must not mutate artist/album or trigger boot
+    // placeholder repeats. If a new title is waiting, let it mature first.
+    const bool refreshDue = !pqAudioLivePending && pqAudioHasValidTitle &&
+        !pqAudioTitleCandidate[0] && strcmp(pqAudioLiveStation,"LOADING MEDIA")!=0 &&
+        pqAudioLiveLastTxMs && (now-pqAudioLiveLastTxMs >= PQ_AUDIO_REFRESH_PERIOD_MS);
+    if (!pqAudioLivePending && !refreshDue) return;
+    // A pending loading placeholder must never overwrite already decoded metadata.
+    if (pqAudioHasValidTitle && pqAudioLoadingQueued) {
+        pqAudioLoadingQueued=false;
+        pqAudioLivePending=true;
+        pqAudioLiveDueMs=now;
+    }
+    // Ignore old loading content if actual metadata is already available.
+    if (pqAudioHasValidTitle && !strcmp(pqAudioLiveStation,"LOADING MEDIA")) {
+        pqAudioLivePending=false;
+        return;
+    }
+    if((int32_t)(now-pqAudioLiveDueMs)<0 || (pqAudioLiveLastTxMs && now-pqAudioLiveLastTxMs<160UL) ||
+       pqRadioBootActive || pqMediaPending || pqBapReplyCount ||
+       pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+    if (!refreshDue && !strcmp(pqAudioLiveStation,pqAudioLiveLastSent) &&
+        !strcmp(pqAudioArtist,pqAudioLastArtist) &&
+        !strcmp(pqAudioAlbum,pqAudioLastAlbum)) {pqAudioLivePending=false;return;}
+    // Keep the exact three-string format proven by the v0.5.8.4 manual test.
+    // Original test maps title, artist, album to three displayed lines.
+    // Target physical MFA lines from the real cluster photo:
+    //     ARTIST / ALBUM / TRACK TITLE.
+    // The existing sendPqMediaText() internally serializes its second argument
+    // first, then its first, then its third. Do NOT change that proven encoder.
+    // Preserve the existing two-line loading screen independently.
+    const bool isLoading = !pqAudioHasValidTitle &&
+                           !strcmp(pqAudioLiveStation,"LOADING MEDIA");
+    // Keep the known three-field wire grammar even for delayed title-only fallback.
+    // Never mistake these fallback labels for actual MQB artist/album metadata.
+    const char *arg1 = isLoading ? pqAudioArtist : (pqAudioAlbum[0] ? pqAudioAlbum : " ");
+    const char *arg2 = isLoading ? pqAudioLiveStation : (pqAudioArtist[0] ? pqAudioArtist : " ");
+    const char *arg3 = isLoading ? "" : pqAudioLiveStation;
+    const uint32_t rejectedBefore=pqMediaRejectCount;
+    sendPqMediaText((const byte*)arg1,(byte)strlen(arg1),
+                    (const byte*)arg2,(byte)strlen(arg2),
+                    (const byte*)arg3,(byte)strlen(arg3));
+    if(pqMediaPending && pqMediaRejectCount==rejectedBefore) {
+        strncpy(pqAudioLiveLastSent,pqAudioLiveStation,sizeof(pqAudioLiveLastSent)-1);
+        pqAudioLiveLastSent[sizeof(pqAudioLiveLastSent)-1]='\0';
+        strncpy(pqAudioLastArtist,pqAudioArtist,sizeof(pqAudioLastArtist)-1);
+        pqAudioLastArtist[sizeof(pqAudioLastArtist)-1]='\0';
+        strncpy(pqAudioLastAlbum,pqAudioAlbum,sizeof(pqAudioLastAlbum)-1);
+        pqAudioLastAlbum[sizeof(pqAudioLastAlbum)-1]='\0';
+        pqAudioLivePending=false;
+        pqAudioLiveLastTxMs=now;
+        ++pqAudioLiveUpdates;
+        if (refreshDue) {
+            ++pqAudioPeriodicRefreshCount;
+            Serial.printf("[PQ AUDIO REFRESH] repeat=%lu title='%s' artist='%s' album='%s'\n",
+                (unsigned long)pqAudioPeriodicRefreshCount, pqAudioLiveStation, pqAudioArtist, pqAudioAlbum);
+        }
+        Serial.printf("[PQ AUDIO LIVE] 66C fct15 queued title='%s' artist='%s' album='%s' count=%lu\n",
+             pqAudioLiveStation,pqAudioArtist,pqAudioAlbum,(unsigned long)pqAudioLiveUpdates);
+    } else { ++pqAudioLiveFailed; pqAudioLiveDueMs=now+250UL; }
+}
+
+// The PQ receiver cannot ask the MQB MIB2 for missing metadata by replaying
+// PQ FunctionLists. This recovery retries the PQ *display session* only; it
+// also keeps waiting for full structured MQB metadata and never resets the ESP32.
+void updatePqAudioRecovery() {
+    if (!pqIgnitionKnown || !pqIgnitionState || !simulateGatewayEnabled ||
+        !pqReady || !pqTxEnabled || !pqMediaEnabled || !pqRadioReplayEnabled ||
+        !pqAudioIgnitionOnMs || pqAudioHasMetadata ||
+        pqAudioRecoveryAttempts>=PQ_AUDIO_RECOVERY_MAX) return;
+    const uint32_t now=millis();
+    if (now-pqAudioIgnitionOnMs < PQ_AUDIO_RECOVERY_FIRST_MS) return;
+    if (pqAudioLastRecoveryMs && now-pqAudioLastRecoveryMs < PQ_AUDIO_RECOVERY_INTERVAL_MS) return;
+    if (pqRadioBootActive || pqMediaPending || pqBapReplyCount ||
+        pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+    pqAudioLastRecoveryMs=now;
+    ++pqAudioRecoveryAttempts;
+    // Re-advertise verified OEM Audio+Radio function lists without power cycling.
+    pqMusicPendingMask |= 0x03;
+    if (pqAudioHasValidTitle && pqAudioLiveStation[0]) {
+        pqAudioLiveLastSent[0]='\0';
+        pqAudioLivePending=true;
+        pqAudioLiveDueMs=now+500UL;
+    }
+    Serial.printf("[PQ AUDIO RECOVERY] attempt=%u/%u full=0 title=%u; queued Audio+Radio lists\n",
+        (unsigned)pqAudioRecoveryAttempts,(unsigned)PQ_AUDIO_RECOVERY_MAX,(unsigned)pqAudioHasValidTitle);
+}
+
+// VW Navigation_SD v2.80: HeartBeat fct 0x04, OperationState 0x0F,
+// CompassInfo 0x10.  Short frames: BAP Status header = 0x4C80|fct;
+// this is a diagnostic lab mode, not a verified cluster-specific fix.
+void updatePqNaviProperties() {
+    if(!pqNaviPropertiesEnabled || !pqReady || !pqTxEnabled || !pqMediaEnabled ||
+       !pqRadioReplayEnabled || !simulateGatewayEnabled) return;
+    if(pqRadioBootActive || pqMediaPending || pqBapReplyCount ||
+       pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+    uint32_t now=millis();
+    if((int32_t)(now-pqNaviPropertyNextMs)<0) return;
+    uint8_t d[5]={}; uint8_t len=0;
+    switch(pqNaviPropertyStep) {
+      case 0: d[0]=0x4C;d[1]=0x84;d[2]=0x0A;len=3;break; // HeartBeatTime 1.0 s
+      case 1: d[0]=0x4C;d[1]=0x8F;d[2]=0x00;len=3;break; // normal operation
+      default: // No verified MQB heading source yet. Never advertise fake North.
+          pqNaviPropertyStep=0;
+          pqNaviPropertyNextMs=now+350UL;
+          return;
+    }
+    if(sendPqFrame(0x67D,len,d)) {
+      ++pqNaviPropertyTx;
+      if(pqNaviPropertyTx<=9 || pqNaviPropertyTx%30==0)
+          Serial.printf("[PQ NAVI PROP] id=67D fct=%02X sent=%lu\n",d[1]&0x3f,(unsigned long)pqNaviPropertyTx);
+      pqNaviPropertyStep=(pqNaviPropertyStep+1)%3;
+      pqNaviPropertyNextMs=now+350UL;
+    } else {++pqNaviPropertyErrors; pqNaviPropertyNextMs=now+500UL;}
+}
+
+// PQ street encoder uses the exact segmented format proven by the manual demo.
+void preparePqNaviLiveStreet() {
+    pqNaviLiveStreetFrame=0;
+    pqNaviLiveStreetFrameCount=0;
+    if(!pqMqbCurrentStreet[0]) return;
+    uint8_t n=(uint8_t)strlen(pqMqbCurrentStreet);
+    if(n>60) n=60;
+    uint8_t payload[64]={};
+    payload[0]=n;
+    memcpy(payload+1,pqMqbCurrentStreet,n);
+    uint8_t total=n+1;
+    uint8_t *first=pqNaviLiveStreetData[0];
+    first[0]=0x80; first[1]=total;first[2]=0x4C;first[3]=0x93;
+    uint8_t chunk=total<4?total:4;
+    memcpy(first+4,payload,chunk);
+    pqNaviLiveStreetLen[0]=4+chunk;
+    pqNaviLiveStreetFrameCount=1;
+    uint8_t offset=chunk,seq=0;
+    while(offset<total && pqNaviLiveStreetFrameCount<16) {
+        uint8_t i=pqNaviLiveStreetFrameCount++;
+        uint8_t *d=pqNaviLiveStreetData[i];
+        d[0]=(uint8_t)(0xC0|seq++);
+        chunk=(total-offset)<7?(total-offset):7;
+        memcpy(d+1,payload+offset,chunk);
+        pqNaviLiveStreetLen[i]=1+chunk;
+        offset+=chunk;
+    }
+}
+void updatePqNaviLive() {
+    if(!pqNaviLiveEnabled || !pqReady || !pqTxEnabled || !simulateGatewayEnabled ||
+       pqRadioBootActive || pqMediaPending || pqBapReplyCount ||
+       pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+    uint32_t now=millis();
+    if((int32_t)(now-pqNaviLiveNextMs)<0) return;
+    // Do not interleave segmented street frames with other NAVI messages.
+    if(pqNaviLiveStreetFrameCount && pqNaviLiveStreetFrame<pqNaviLiveStreetFrameCount) {
+        uint8_t i=pqNaviLiveStreetFrame;
+        if(sendPqFrame(0x67D,pqNaviLiveStreetLen[i],pqNaviLiveStreetData[i])) {
+            ++pqNaviLiveStreetFrame;
+            pqNaviLiveNextMs=now+25;
+            if(pqNaviLiveStreetFrame==pqNaviLiveStreetFrameCount) {
+                ++pqNaviLiveStreetSent;
+                pqNaviLiveStreetDueMs=now+3000;
+                pqNaviLiveStreetFrameCount=0;
+                Serial.printf("[PQ NAVI LIVE] street='%s' delivered count=%lu\n",pqMqbCurrentStreet,(unsigned long)pqNaviLiveStreetSent);
+            }
+        } else { ++pqNaviLiveErrors; pqNaviLiveNextMs=now+100; }
+        return;
+    }
+    // Refresh street every 3s, as well as on a newly decoded street.
+    if(pqMqbCurrentStreet[0] && (!pqNaviLiveStreetDueMs || (int32_t)(now-pqNaviLiveStreetDueMs)>=0)) {
+        preparePqNaviLiveStreet();
+        pqNaviLiveNextMs=now;
+        return;
+    }
+    // Replay MQB function 0x90's *raw* 3-byte payload in PQ CompassInfo 0x10.
+    // No scaling assumed: user compares MFA compass to MIB compass.
+    if(pqNaviHeadingValid && now-pqNaviHeadingLastRxMs<10000UL) {
+        const uint8_t d[5]={0x4C,0x90,pqNaviHeading[0],pqNaviHeading[1],pqNaviHeading[2]};
+        if(sendPqFrame(0x67D,5,d)) {
+            ++pqNaviLiveHeadingSent;
+            if(pqNaviLiveHeadingSent<15 || pqNaviLiveHeadingSent%30==0)
+                Serial.printf("[PQ NAVI LIVE] compass MQB90 raw=%02X %02X %02X -> PQ10 count=%lu\n",d[2],d[3],d[4],(unsigned long)pqNaviLiveHeadingSent);
+            pqNaviLiveNextMs=now+700;
+        } else {++pqNaviLiveErrors;pqNaviLiveNextMs=now+150;}
+    } else pqNaviLiveNextMs=now+150;
+}
+
+void updatePqNaviRecovery() {
+    if(!pqNaviRecoveryPending || !pqNaviRecoveryEnabled || !pqReady || !pqTxEnabled ||
+       !pqMediaEnabled || !simulateGatewayEnabled || !pqMusicFunctionReplayEnabled) return;
+    if(pqRadioBootActive || pqMediaPending || pqBapReplyCount ||
+       pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+    pqMusicPendingMask |= (1U << 2); // Reuse OEM 0x67D 8-frame FunctionList, no invented payload.
+    pqNaviRecoveryPending=false;
+    ++pqNaviRecoveryCount;
+    Serial.printf("[PQ NAVI RECOVERY] queued OEM FunctionList 0x67D count=%lu\n",(unsigned long)pqNaviRecoveryCount);
+}
+
+// v0.5.9.22: OEM PQ25 telephone menu bootstrap captured on 2026-10-26.
+// 0x66F = BAP_Telefon_04, LSG 0x2B (secondary display). Experimental on isolated
+// PQ CAN only: don't transmit alongside an original radio/telephone provider.
+// Exactly one segmented transfer at a time; guard against audio BAP interleaving.
+bool pqPhoneProbeEnabled=false;
+bool pqPhoneTransferActive=false;
+uint32_t pqPhoneProbeNextMs=0, pqPhoneProbeSent=0, pqPhoneProbeErrors=0;
+uint8_t pqPhoneProbeStep=0;
+uint32_t pqPhoneProbeRuns=0;
+struct PqPhoneCaptureFrame {uint8_t len;uint8_t bytes[8];};
+// OEM capture: config-status, separate segmented function-list, D2 status,
+// then segmented D4 display text "Please switch on Bluetooth."
+static const PqPhoneCaptureFrame pqPhoneBootFrames[]={
+ {8,{0x0A,0xC2,0x03,0x00,0x2B,0x00,0x03,0x01}},
+ {8,{0x80,0x08,0x3A,0xC3,0x78,0x01,0xFF,0x00}},
+ {5,{0xC0,0x00,0x00,0x00,0x00}},
+ {8,{0x80,0x08,0x4A,0xD2,0x02,0x07,0x08,0x00}},
+ {5,{0xC0,0x00,0x00,0x00,0x00}},
+ {8,{0x90,0x30,0x4A,0xD4,0x01,0x00,0x00,0x47}},
+ {8,{0xD0,0x00,0x04,0x00,0x00,0x80,0x0D,0x50}},
+ {8,{0xD1,0x6C,0x65,0x61,0x73,0x65,0x20,0x73}},
+ {8,{0xD2,0x77,0x69,0x74,0x63,0x68,0x01,0x00}},
+ {8,{0xD3,0x80,0x0D,0x6F,0x6E,0x20,0x42,0x6C}},
+ {8,{0xD4,0x75,0x65,0x74,0x6F,0x6F,0x74,0x68}},
+ {8,{0xD5,0x2E,0x02,0x00,0x80,0x00,0x03,0x00}},
+ {3,{0xD6,0x80,0x00}}
+};
+static const uint8_t pqPhoneBootCount=sizeof(pqPhoneBootFrames)/sizeof(pqPhoneBootFrames[0]);
+void updatePqPhoneProbe(){
+ if(!pqPhoneProbeEnabled || !pqReady || !pqTxEnabled || !pqMediaEnabled ||
+    !simulateGatewayEnabled || !pqRadioReplayEnabled) {
+    pqPhoneTransferActive=false;return;
+ }
+ const uint32_t now=millis();
+ if((int32_t)(now-pqPhoneProbeNextMs)<0) return;
+ // Allow a complete audio/menu boot and any outstanding segmented BAP replies
+ // before starting phone test; once started, don't interleave music transfers.
+ if(!pqPhoneTransferActive){
+   if(pqRadioBootActive || pqMediaPending || pqBapReplyCount ||
+      pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+   pqPhoneTransferActive=true;
+   pqPhoneProbeStep=0;
+   Serial.println(F("[PQ PHONE INIT] OEM 66F phone bootstrap starting"));
+ }
+ const PqPhoneCaptureFrame &f=pqPhoneBootFrames[pqPhoneProbeStep];
+ if(!sendPqFrame(0x66F,f.len,f.bytes)){
+    ++pqPhoneProbeErrors;pqPhoneProbeNextMs=now+100UL;return;
+ }
+ ++pqPhoneProbeSent;
+ Serial.printf("[PQ PHONE INIT] 66F segment=%u/%u sent=%lu\n",
+   (unsigned)(pqPhoneProbeStep+1),(unsigned)pqPhoneBootCount,(unsigned long)pqPhoneProbeSent);
+ pqPhoneProbeStep++;
+ pqPhoneProbeNextMs=now+25UL;
+ if(pqPhoneProbeStep>=pqPhoneBootCount){
+   pqPhoneTransferActive=false;
+   pqPhoneProbeEnabled=false; // One-shot, no periodic synthetic phone status.
+   ++pqPhoneProbeRuns;
+   Serial.println(F("[PQ PHONE INIT] OEM transfer complete. Check MFA Phone menu."));
+ }
+}
+
+
+
+// v0.5.9.27 — additive phone OEM display replay, sourced from recorded PQ25 0x66F.
+// Does not replace BAP FunctionLists; legacy pqphone session is intentionally blocked.
+static const PqPhoneCaptureFrame pqPhoneOemMenuFrames[] = {
+ { 8, { 0x0A, 0xC2, 0x03, 0x00, 0x2B, 0x00, 0x03, 0x01 } }, // OEM t=20304
+ { 8, { 0x4A, 0xD3, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00 } }, // OEM t=20326
+ { 8, { 0x80, 0x2C, 0x4A, 0xC1, 0x03, 0x00, 0x2B, 0x00 } }, // OEM t=20345
+ { 8, { 0xC0, 0x03, 0x01, 0x08, 0x00, 0x78, 0x01, 0xFF } }, // OEM t=20364
+ { 8, { 0xC1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x00 } }, // OEM t=20393
+ { 8, { 0xC2, 0x00, 0x03, 0x01, 0x00, 0x08, 0x00, 0x02 } }, // OEM t=20406
+ { 8, { 0xC3, 0x07, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00 } }, // OEM t=20425
+ { 8, { 0xC4, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x01 } }, // OEM t=20446
+ { 3, { 0x4A, 0xCF, 0x02 } }, // OEM t=20465
+ { 8, { 0x4A, 0xD3, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00 } }, // OEM t=20484
+ { 6, { 0xC5, 0x01, 0x00, 0x00, 0x00, 0x01 } }, // OEM t=20505
+ { 4, { 0x4A, 0xD0, 0x00, 0x03 } }, // OEM t=20535
+ { 4, { 0x4A, 0xD1, 0x01, 0x00 } }, // OEM t=20585
+ { 3, { 0x4A, 0xCF, 0x00 } }, // OEM t=20754
+ { 8, { 0x80, 0x08, 0x4A, 0xD2, 0x02, 0x07, 0x08, 0x00 } }, // OEM t=20794
+ { 5, { 0xC0, 0x00, 0x00, 0x00, 0x00 } }, // OEM t=20836
+ { 8, { 0x90, 0x30, 0x4A, 0xD4, 0x01, 0x00, 0x00, 0x47 } }, // OEM t=20821
+ { 8, { 0xD0, 0x00, 0x04, 0x00, 0x00, 0x80, 0x0D, 0x50 } }, // OEM t=20855
+ { 8, { 0xD1, 0x6C, 0x65, 0x61, 0x73, 0x65, 0x20, 0x73 } }, // OEM t=20875
+ { 8, { 0xD2, 0x77, 0x69, 0x74, 0x63, 0x68, 0x01, 0x00 } }, // OEM t=20894
+ { 8, { 0xD3, 0x80, 0x0D, 0x6F, 0x6E, 0x20, 0x42, 0x6C } }, // OEM t=20916
+ { 8, { 0xD4, 0x75, 0x65, 0x74, 0x6F, 0x6F, 0x74, 0x68 } }, // OEM t=20934
+ { 8, { 0xD5, 0x2E, 0x02, 0x00, 0x80, 0x00, 0x03, 0x00 } }, // OEM t=20954
+ { 3, { 0xD6, 0x80, 0x00 } }, // OEM t=20982
+};
+static const uint8_t pqPhoneOemMenuCount = sizeof(pqPhoneOemMenuFrames)/sizeof(pqPhoneOemMenuFrames[0]);
+bool pqPhoneOemMenuEnabled=false, pqPhoneOemMenuActive=false;
+uint8_t pqPhoneOemMenuStep=0;
+uint32_t pqPhoneOemMenuDue=0, pqPhoneOemMenuSent=0, pqPhoneOemMenuErrors=0, pqPhoneOemMenuRuns=0;
+// v28: bounded, event-driven screen retention. No boot FunctionList replacement.
+bool pqPhoneOemHoldEnabled=true;
+bool pqPhoneOemHoldSeenD5=false;
+bool pqPhoneOemHoldSawSelection=false;
+bool pqPhoneOemHoldReplayPending=false;
+bool pqPhoneOemHoldScreenActive=false;
+uint8_t pqPhoneOemHoldStep=16;
+uint8_t pqPhoneOemHoldRefreshCount=0;
+uint32_t pqPhoneOemHoldNextMs=0;
+uint32_t pqPhoneOemHoldLastD3Ms=0;
+uint32_t pqPhoneOemHoldLastScreenMs=0;
+uint32_t pqPhoneOemHoldLastRequestMs=0;
+uint32_t pqPhoneOemHoldD3Count=0;
+uint32_t pqPhoneOemHoldD5Count=0;
+uint32_t pqPhoneOemHoldTx=0;
+uint32_t pqPhoneOemHoldTxErrors=0;
+void observePqPhoneOemMenu(uint16_t id,uint8_t len,const uint8_t *b) {
+  if(id!=0x67C || !b || len<2) return;
+  uint32_t now=millis();
+  if(len>=3 && b[0]==0x0A && b[1]==0xD5 && b[2]==0x01) {
+    ++pqPhoneOemHoldD5Count;
+    pqPhoneOemHoldSeenD5=true;
+    pqPhoneOemHoldLastScreenMs=now;
+    Serial.println(F("[PQ PHONE HOLD] MFA D5 screen ACK"));
+  }
+  if(len>=8 && b[0]==0x2A && b[1]==0xD3 && b[2]==0xFE && b[3]==0x00 && b[4]==0x00 && b[5]==0x00 && b[6]==0x03 && b[7]==0xFF) {
+    ++pqPhoneOemHoldD3Count;
+    pqPhoneOemHoldSawSelection=true;
+    pqPhoneOemHoldLastD3Ms=now;
+    if(pqPhoneOemHoldEnabled && pqPhoneOemHoldSeenD5 && !pqPhoneOemMenuActive &&
+       !pqPhoneOemHoldReplayPending && !pqPhoneOemHoldScreenActive &&
+       pqPhoneOemHoldRefreshCount<4 && (uint32_t)(now-pqPhoneOemHoldLastScreenMs)>450UL) {
+       pqPhoneOemHoldReplayPending=true;
+       pqPhoneOemHoldStep=16; // D4 screen start; preserve C1/config, do not reinitialize
+       pqPhoneOemHoldNextMs=now+35UL;
+       Serial.println(F("[PQ PHONE HOLD] D3 select -> D4 refresh queued"));
+    }
+  }
+  if(len>=8 && b[0]==0x2A && b[1]==0xD3 && b[2]==0xFF && b[3]==0x00 &&
+     b[4]==0x00 && b[5]==0x00 && b[6]==0x00 && b[7]==0xFF) {
+    Serial.println(F("[PQ PHONE SCREEN] D3 FF observed; screen selection changed (meaning unconfirmed)"));
+    // No forced screen re-entry: capture precise transition rather than fighting MFA.
+    pqPhoneOemHoldReplayPending=false;
+  }
+  // Explicit new C2 after a completed OEM session is a sign MFA restarted negotiation.
+  // Observe only; never inject a conflicting second full C1 response.
+  if(len==2 && b[0]==0x1A && b[1]==0xC2 && pqPhoneOemHoldSeenD5 &&
+       (uint32_t)(now-pqPhoneOemHoldLastRequestMs)>1500UL) {
+    pqPhoneOemHoldLastRequestMs=now;
+    Serial.println(F("[PQ PHONE HOLD] MFA C2 renegotiation observed (passive)"));
+  }
+}
+void updatePqPhoneOemHold() {
+  if((!pqPhoneOemHoldEnabled && !pqPhoneOemHoldScreenActive) || !pqPhoneOemHoldReplayPending || pqPhoneOemMenuActive ||
+     !pqReady || !pqTxEnabled || !pqMediaEnabled || !simulateGatewayEnabled) return;
+  const uint32_t now=millis();
+  if((int32_t)(now-pqPhoneOemHoldNextMs)<0) return;
+  if(!pqPhoneOemHoldScreenActive) {
+    // Do not interleave with an existing 66F long transfer or any boot replay.
+    if(pqPhoneTransferActive || pqPhoneSessionEnabled || pqRadioBootActive ||
+       pqMusicActiveGroup>=0 || (pqMusicPendingMask & 0x06) || pqMusicAutoPending ||
+       pqBapReplyCount || pqMediaPending) return;
+    pqPhoneOemHoldScreenActive=true;
+    pqPhoneOemHoldStep=16;
+    Serial.println(F("[PQ PHONE HOLD] D4 screen refresh begin"));
+  }
+  const PqPhoneCaptureFrame &f=pqPhoneOemMenuFrames[pqPhoneOemHoldStep];
+  if(!sendPqFrame(0x66F,f.len,f.bytes)) {
+     ++pqPhoneOemHoldTxErrors;
+     pqPhoneOemHoldNextMs=now+35UL;
+     return;
+  }
+  ++pqPhoneOemHoldTx;
+  ++pqPhoneOemHoldStep;
+  pqPhoneOemHoldNextMs=now+30UL;
+  if(pqPhoneOemHoldStep>=pqPhoneOemMenuCount) {
+    pqPhoneOemHoldScreenActive=false;
+    pqPhoneOemHoldReplayPending=false;
+    ++pqPhoneOemHoldRefreshCount;
+    pqPhoneOemHoldLastScreenMs=now;
+    Serial.printf("[PQ PHONE HOLD] D4 refresh done count=%u tx=%lu errors=%lu\n",
+       (unsigned)pqPhoneOemHoldRefreshCount,(unsigned long)pqPhoneOemHoldTx,(unsigned long)pqPhoneOemHoldTxErrors);
+  }
+}
+void updatePqPhoneOemMenu() {
+  if(!pqPhoneOemMenuEnabled || !pqReady || !pqTxEnabled || !pqMediaEnabled ||
+     !pqRadioReplayEnabled || !simulateGatewayEnabled || pqPhoneSessionEnabled) {
+    pqPhoneOemMenuActive=false;return;
+  }
+  const uint32_t now=millis();
+  if((int32_t)(now-pqPhoneOemMenuDue)<0) return;
+  if(!pqPhoneOemMenuActive) {
+    // Preserve ALL three original OEM FunctionLists and allow any pending BAP transfer to finish.
+    if(pqRadioBootActive || pqMediaPending || pqBapReplyCount || pqMusicAutoPending ||
+       pqMusicActiveGroup>=0 || pqMusicPendingMask || pqPhoneTransferActive) return;
+    pqPhoneOemMenuActive=true;
+    pqPhoneOemMenuStep=0;
+    Serial.println(F("[PQ PHONE OEM] Replay begins; native 66F/66C/67D FunctionLists preserved"));
+  }
+  const PqPhoneCaptureFrame &f=pqPhoneOemMenuFrames[pqPhoneOemMenuStep];
+  if(!sendPqFrame(0x66F,f.len,f.bytes)) {
+    ++pqPhoneOemMenuErrors; pqPhoneOemMenuDue=now+100; return;
+  }
+  ++pqPhoneOemMenuSent;
+  if(pqPhoneOemMenuStep<5 || pqPhoneOemMenuStep+1==pqPhoneOemMenuCount || f.bytes[0]==0x90)
+    Serial.printf("[PQ PHONE OEM] %u/%u id=66F first=%02X %02X tx=%lu\n",
+      (unsigned)(pqPhoneOemMenuStep+1),(unsigned)pqPhoneOemMenuCount,
+      f.bytes[0],f.bytes[1],(unsigned long)pqPhoneOemMenuSent);
+  ++pqPhoneOemMenuStep;
+  pqPhoneOemMenuDue=now+30;
+  if(pqPhoneOemMenuStep>=pqPhoneOemMenuCount) {
+    ++pqPhoneOemMenuRuns;
+    pqPhoneOemMenuActive=false;
+    pqPhoneOemMenuEnabled=false; // one-shot; never saturate the bus
+    pqPhoneScreenProtectionUntilMs=now+6500UL;
+    Serial.println(F("[PQ PHONE SCREEN] 66F boot replay deferred for 6500ms; 66C/67D untouched"));
+    Serial.println(F("[PQ PHONE OEM] Replay complete. Inspect MFA phone menu; NAVI remains native."));
+  }
+}
+
+// Passat 0x66F observations: config, FunctionList, heartbeat and D7 ack.
+// All TX stays on the isolated PQ bus. No fake UDS/diagnostic module identity.
+void updatePqPhoneSession() {
+  if(!pqPhoneSessionEnabled || !pqReady || !pqTxEnabled || !pqMediaEnabled ||
+     !pqRadioReplayEnabled || !simulateGatewayEnabled || pqPhoneTransferActive ||
+     pqRadioBootActive || pqMediaPending || pqBapReplyCount ||
+     pqMusicActiveGroup>=0 || pqMusicPendingMask || pqMusicAutoPending) return;
+  const uint32_t now=millis();
+  if((int32_t)(now-pqPhoneSessionNextMs)<0) return;
+  // Publish periodic provider liveness; individual requests take priority.
+  if(!pqPhoneSessionPending && now-pqPhoneSessionLastHeartbeatMs>=900UL) pqPhoneSessionPending|=4;
+  if(!pqPhoneSessionPending) return;
+  // EXACT 7-frame 4A C1 response from original PQ25 ignition session (10.442-10.556s).
+  // No guessed network-management or diagnostic frames are transmitted.
+  static const PqPhoneCaptureFrame c1Frames[]={
+    {8,{0x80,0x2C,0x4A,0xC1,0x03,0x00,0x2B,0x00}},
+    {8,{0xC0,0x03,0x01,0x08,0x00,0x78,0x01,0xFF}},
+    {8,{0xC1,0x00,0x00,0x00,0x00,0x00,0x0A,0x00}},
+    {8,{0xC2,0x00,0x01,0x01,0x00,0x08,0x00,0x00}},
+    {8,{0xC3,0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
+    {8,{0xC4,0x00,0x00,0x00,0x00,0xFF,0xFF,0x01}},
+    {6,{0xC5,0x01,0x00,0x00,0x00,0x01}}
+  };
+  if(pqPhoneSessionC1Step || (pqPhoneSessionPending & 0x10)) {
+    if(!pqPhoneSessionC1Step) pqPhoneSessionC1Step=1;
+    const PqPhoneCaptureFrame &f=c1Frames[pqPhoneSessionC1Step-1];
+    if(!sendPqFrame(0x66F,f.len,f.bytes)) {
+      ++pqPhoneSessionTxErrors; pqPhoneSessionNextMs=now+60;return;
+    }
+    ++pqPhoneSessionResponseCount;
+    Serial.printf("[PQ PHONE C1 TX] %u/7 sent=%lu\n",(unsigned)pqPhoneSessionC1Step,(unsigned long)pqPhoneSessionResponseCount);
+    if(++pqPhoneSessionC1Step>7) {pqPhoneSessionC1Step=0;pqPhoneSessionPending&=~0x10;}
+    pqPhoneSessionNextMs=now+30;
+    return;
+  }
+  static const uint8_t config[]={0x3A,0xC2,0x03,0x00,0x2B,0x00,0x03,0x01};
+  static const uint8_t flStart[]={0x80,0x08,0x3A,0xC3,0x78,0x01,0xFF,0x00};
+  static const uint8_t flEnd[]={0xC0,0x00,0x00,0x00,0x00};
+  static const uint8_t heartbeat[]={0x3A,0xC4,0x0A};
+  static const uint8_t d7[]={0x4A,0xD7,0x01};
+  const uint8_t *data=nullptr;uint8_t dlc=0;const char *tag="";
+  if(pqPhoneSessionListStep) {
+    data=flEnd;dlc=5;tag="C3-final";
+  } else if(pqPhoneSessionPending&1) {data=config;dlc=8;tag="C2";}
+  else if(pqPhoneSessionPending&2) {data=flStart;dlc=8;tag="C3-start";}
+  else if(pqPhoneSessionPending&8) {data=d7;dlc=3;tag="D7";}
+  else if(pqPhoneSessionPending&4) {data=heartbeat;dlc=3;tag="C4";}
+  if(!data) return;
+  if(!sendPqFrame(0x66F,dlc,data)) {++pqPhoneSessionTxErrors;pqPhoneSessionNextMs=now+60;return;}
+  ++pqPhoneSessionResponseCount;
+  if(pqPhoneSessionListStep) {pqPhoneSessionListStep=0;pqPhoneSessionPending&=~2;}
+  else if(data==config) pqPhoneSessionPending&=~1;
+  else if(data==flStart) pqPhoneSessionListStep=1;
+  else if(data==d7) pqPhoneSessionPending&=~8;
+  else {pqPhoneSessionPending&=~4;pqPhoneSessionLastHeartbeatMs=now;}
+  pqPhoneSessionNextMs=now+35;
+  if(pqPhoneSessionResponseCount<=20 || pqPhoneSessionResponseCount%100==0)
+     Serial.printf("[PQ PHONE SESSION TX] 66F %s sent=%lu failures=%lu\n",tag,(unsigned long)pqPhoneSessionResponseCount,(unsigned long)pqPhoneSessionTxErrors);
+}
+
+
 void loop()
 {
     pollPqCan();
     updatePqRadioReplay();
-    updatePqMediaTx();
-    updatePqBapReplies();
+    updatePqTextTest();
+    updatePqAudioTitleCandidate();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqAudioLive();
+    updatePqAudioRecovery();
+    updatePqNaviRecovery();
+    updatePqNaviProperties();
+    updatePqNaviLive();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqMediaTx();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqBapReplies();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqMusicFunctionReplay();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqOemStateReplay();
+    if(!pqPhoneOemMenuActive) updatePqPhoneProbe();
+    updatePqPhoneSession();
+    updatePqPhoneOemMenu();
+    updatePqPhoneOemHold();
+    updateAutoDiagnostics();
     updateMibShutdown();
     updateClock();
 
@@ -2273,9 +3363,24 @@ void sendMessages()
 // CAN TRANSMISSION
 // ============================================================
 
+bool mqbKombi02TraceEnabled = true;
+uint32_t mqbKombi02TraceLastMs=0;
 bool sendCanMessage(CanMessage &message)
 {
-    return sendRawCan(message.id, message.extended, message.dlc, message.data);
+    if(message.id==0x6B7 && autoDiagEnabled && !mqbKombi02TraceEnabled && millis()-autoDiagMqbTempLastLogMs>=10000UL) { autoDiagMqbTempLastLogMs=millis(); Serial.println(F("[AUTO TEMP] 6B7 trace disabled; use mqbtemp on")); }
+    if(message.id==0x6B7 && mqbKombi02TraceEnabled &&
+       (mqbKombi02TraceLastMs==0 || millis()-mqbKombi02TraceLastMs>=1000UL)) {
+        mqbKombi02TraceLastMs=millis();
+        Serial.printf("[MQB TEMP TX] 6B7 dlc=%u data=", message.dlc);
+        for(uint8_t i=0;i<message.dlc;i++) Serial.printf("%02X%s",message.data[i],i+1<message.dlc?" ":"");
+        Serial.printf(" temp=%.1fC PQraw=%02X age=%lums qbit=%u\n",benchData.outsideTemperatureC,pqOutsideLastRaw,
+            (unsigned long)(pqOutsideLastMs?millis()-pqOutsideLastMs:0),(unsigned)((message.data[6]>>7)&1));
+    }
+    bool sent=sendRawCan(message.id, message.extended, message.dlc, message.data);
+    if(message.id==0x6B7 && autoDiagEnabled) {
+      if(sent) ++autoDiagMqbTempOk; else ++autoDiagMqbTempFail;
+    }
+    return sent;
 }
 
 bool sendRawCan(unsigned long id, bool extended, byte dlc, const byte *data)
@@ -2348,7 +3453,7 @@ void processDiagnosticSpoof(
         sendDiagF197FirstFrame();
         diagF197AwaitingFlowControl = true;
 
-        Serial.println(F("[DIAG] VCDS requested DID F197"));
+        Serial.println(F("[DIAG] PQ VCDS requested DID F197"));
         Serial.println(F("[DIAG] Sending component identity: MQB-PQ-BRIDGE"));
         return;
     }
@@ -2391,7 +3496,7 @@ void sendDiagF197FirstFrame()
         (byte)DIAG_COMPONENT_NAME[2]
     };
 
-    sendRawCan(VCDS_5F_RESPONSE_ID, false, 8, frame);
+    sendPqFrame((uint16_t)VCDS_5F_RESPONSE_ID, 8, frame);
 }
 
 void sendDiagF197ConsecutiveFrames()
@@ -2419,12 +3524,12 @@ void sendDiagF197ConsecutiveFrames()
         0xAA, 0xAA, 0xAA, 0xAA
     };
 
-    sendRawCan(VCDS_5F_RESPONSE_ID, false, 8, frame21);
+    sendPqFrame((uint16_t)VCDS_5F_RESPONSE_ID, 8, frame21);
 
     // The capture used STmin = 1 ms.
     delay(1);
 
-    sendRawCan(VCDS_5F_RESPONSE_ID, false, 8, frame22);
+    sendPqFrame((uint16_t)VCDS_5F_RESPONSE_ID, 8, frame22);
 }
 
 
@@ -2714,9 +3819,10 @@ void updateKombi02(CanMessage &message)
     // KBI_FStatus_Tank, bit 47. Keep zero = normal/valid test state.
     setBitsIntel(message.data, 47, 1, 0);
 
-    // Polo 6C capture at reported 11.5 C: Kombi_02 byte 6 is always 0x00.
-    // Validity/Q-bit semantics remain unverified. Match the real capture by default.
-    setBitsIntel(message.data, 55, 1, 0);
+    // vw_mqb.dbc: KBI_QBit_Aussen_Temp_gef at bit 55 (byte 6 bit 7).
+    // Experimental: mark fresh PQ temperature as valid, otherwise invalid.
+    const bool freshTemp = pqOutsideLastMs && (millis()-pqOutsideLastMs <= PQ_OUTSIDE_TIMEOUT_MS);
+    setBitsIntel(message.data, 55, 1, (mqbTempQualityTestEnabled && freshTemp) ? 1 : 0);
 
     // KBI_Aussen_Temp_gef, bits 56..63, factor 0.5, offset -50.
     float temp = benchData.outsideTemperatureC;
@@ -3051,7 +4157,7 @@ void monitorCan()
             buffer[i] = rx.data[i];
         }
 
-        processDiagnosticSpoof(id, extended, len, buffer);
+        forwardMqbDiagnostic(id, extended, len, buffer);
         decodeInfotainmentFeedback(id, extended, len, buffer);
         processBcProvider(id, extended, len, buffer);
 
@@ -3178,6 +4284,7 @@ static void appendBapLongBytes(
     {
         if (msg.length >= sizeof(msg.buffer))
         {
+            Serial.printf("[PQ AUDIO MQB OVERFLOW] BAP segmented=%u max=%u\n", (unsigned)msg.length, (unsigned)sizeof(msg.buffer));
             break;
         }
 
@@ -3190,7 +4297,7 @@ static void appendBapLongBytes(
 static void printPrintableRuns(
     const __FlashStringHelper *prefix,
     const byte *buffer,
-    byte length
+    uint16_t length
 )
 {
     bool printedHeader = false;
@@ -3285,13 +4392,44 @@ static void finishNaviLongMessage()
         );
     }
     else if (naviLongMessage.functionClass == 0x4C &&
-             naviLongMessage.functionId == 0x94)
+             (naviLongMessage.functionId == 0x93 || naviLongMessage.functionId == 0x94))
     {
-        printPrintableRuns(
-            F("[NAVI] Road text: "),
-            naviLongMessage.buffer,
-            naviLongMessage.length
-        );
+        // MQB 0x93 = CURRENT road, MQB 0x94 = NEXT road. Both use
+        // a one-byte string length followed by that many printable characters.
+        const uint8_t fn=naviLongMessage.functionId;
+        char street[sizeof(pqMqbCurrentStreet)] = {};
+        size_t w=0;
+        const uint16_t available=naviLongMessage.length;
+        if (available >= 2) {
+            const uint8_t expected=naviLongMessage.buffer[0];
+            if (expected > 0 && expected <= available-1 && expected < sizeof(street)) {
+                bool valid=true;
+                for (uint8_t i=0;i<expected;i++) {
+                    uint8_t c=naviLongMessage.buffer[1+i];
+                    if(c < 0x20 || c > 0x7E) { valid=false; break; }
+                    street[w++]=(char)c;
+                }
+                if(!valid) w=0;
+            }
+        }
+        if (w >= 2) {
+            char *dst=(fn==0x93)?pqMqbCurrentStreet:pqMqbNextStreet;
+            if(strcmp(street,dst)!=0) {
+                strncpy(dst,street,sizeof(pqMqbCurrentStreet)-1);
+                dst[sizeof(pqMqbCurrentStreet)-1]='\0';
+                if(fn==0x93) {
+                    pqMqbStreetLastRxMs=millis();
+                    pqNaviLiveStreetDueMs=0;
+                    ++pqMqbStreetUpdates;
+                }
+                Serial.printf("[PQ NAVI ROAD] MQB %02X %s='%s'\n",fn,
+                    fn==0x93?"CURRENT":"NEXT",dst);
+            }
+        } else {
+            Serial.printf("[PQ NAVI ROAD] MQB %02X incomplete/invalid bytes=%u raw=",fn,(unsigned)available);
+            for(uint16_t i=0;i<available && i<24;i++) Serial.printf("%02X%s",naviLongMessage.buffer[i],(i+1<available && i<23)?" ":"");
+            Serial.println();
+        }
     }
 
     resetBapLongMessage(naviLongMessage);
@@ -3457,6 +4595,25 @@ void handlePhoneBap(unsigned long id, byte dlc, const byte *data)
 
 void handleNaviBap(unsigned long id, byte dlc, const byte *data)
 {
+    // Compass source probe only: do not equate the MQB function numbers to
+    // the PQ Navigation_SD function catalogue without a matching CAN capture.
+    if(dlc>=3 && data[0]==0x4C && data[1]==0x90) {
+        ++pqMqbCompassProbeCount;
+        if(dlc>=5) {
+            // Deliberately unmodified MQB fct 0x90 payload -> PQ fct 0x10.
+            // Experimental: this tests whether these three bytes share encoding.
+            if(!pqNaviHeadingValid || memcmp(pqNaviHeading,data+2,3)!=0) {
+                memcpy(pqNaviHeading,data+2,3);
+                pqNaviHeadingLastRxMs=millis();
+                pqNaviHeadingValid=true;
+                pqNaviLiveNextMs=0;
+            } else pqNaviHeadingLastRxMs=millis();
+        }
+        if(pqMqbCompassProbeCount<=12 || pqMqbCompassProbeCount%100==0) {
+            Serial.printf("[PQ NAVI COMPASS PROBE] MQB id=%08lX raw=",id);
+            for(byte i=0;i<dlc;i++) Serial.printf("%02X%s",data[i],i+1<dlc?" ":"\n");
+        }
+    }
     // Route/navigation state candidate captured on 0x17333210.
     if (dlc >= 3 && data[0] == 0x4C)
     {
@@ -3545,7 +4702,7 @@ void handleNaviBap(unsigned long id, byte dlc, const byte *data)
         }
 
         // Non-text short frames do not need to remain open.
-        if (!((data[2] == 0x4C && data[3] == 0x94) ||
+        if (!((data[2] == 0x4C && (data[3] == 0x93 || data[3] == 0x94)) ||
               (data[2] == 0x4C && data[3] == 0xAE)))
         {
             finishNaviLongMessage();
@@ -3590,6 +4747,9 @@ void decodeAsciiTransport(unsigned long id, byte dlc, const byte *data)
     {
         asciiMessageActive = true;
         asciiActiveId = id;
+        pqMqbChannel=data[2]; pqMqbIndex=data[3];
+        pqMqbTextLength=0;
+        pqMqbTextBuffer[0]='\0';
         asciiExpectedLength = data[4];
         asciiPrintedLength = 0;
 
@@ -3616,6 +4776,9 @@ void decodeAsciiTransport(unsigned long id, byte dlc, const byte *data)
             asciiPrintedLength >= asciiExpectedLength)
         {
             Serial.println('"');
+            if(asciiActiveId==0x17333111UL || asciiActiveId==0x17333110UL ||
+               asciiActiveId==0x17333211UL || asciiActiveId==0x17333210UL)
+                pqAudioCompleteAscii(asciiActiveId,pqMqbChannel,pqMqbIndex);
             asciiMessageActive = false;
         }
 
@@ -3633,6 +4796,9 @@ void decodeAsciiTransport(unsigned long id, byte dlc, const byte *data)
             asciiPrintedLength >= asciiExpectedLength)
         {
             Serial.println('"');
+            if(asciiActiveId==0x17333111UL || asciiActiveId==0x17333110UL ||
+               asciiActiveId==0x17333211UL || asciiActiveId==0x17333210UL)
+                pqAudioCompleteAscii(asciiActiveId,pqMqbChannel,pqMqbIndex);
             asciiMessageActive = false;
         }
 
@@ -3658,6 +4824,9 @@ void printAsciiPayload(const byte *data, byte startIndex, byte dlc)
             if (asciiMessageActive)
             {
                 Serial.println('"');
+                if(asciiActiveId==0x17333111UL || asciiActiveId==0x17333110UL ||
+                   asciiActiveId==0x17333211UL || asciiActiveId==0x17333210UL)
+                    pqAudioCompleteAscii(asciiActiveId,pqMqbChannel,pqMqbIndex);
                 asciiMessageActive = false;
             }
             return;
@@ -3665,6 +4834,8 @@ void printAsciiPayload(const byte *data, byte startIndex, byte dlc)
 
         if (value >= 0x20 && value <= 0x7E)
         {
+            if(pqMqbTextLength<sizeof(pqMqbTextBuffer)-1)
+                pqMqbTextBuffer[pqMqbTextLength++]=(char)value;
             Serial.write(value);
         }
         else
@@ -3742,6 +4913,61 @@ static bool looksLikeFmFrequency(const char *value)
     return dotSeen && digitCount >= 3;
 }
 
+// Capture-confirmed RADIO long-message fallback: each printable field is
+// length-prefixed; 0x48/0x49/0x4A label the Title/Artist/Album fields.
+// Unlike printPrintableRuns(), do not count the length byte or next field
+// tag as part of the displayed string.
+// v0.5.9.4: decode the SAME grammar as tryPrintMediaMetadata().
+// [titleLen] title 48 [00 00] [artistLen] artist 49 [albumLen] album 4A
+// Previous parser erroneously treated 0x48/0x49 as optional PREFIXES.
+static bool pqDecodeRadioTriplet(const byte *b, uint16_t n) {
+    if(!b || n<7) return false;
+    uint16_t p=0;
+    const uint8_t tl=b[p++];
+    if(!tl || tl>64 || p+tl+4>n) return false;
+    const uint16_t tp=p; p+=tl;
+    if(b[p++]!=0x48) return false;
+    // OEM capture permits two zero bytes between title and artist length.
+    for(uint8_t i=0;i<2 && p<n && b[p]==0x00;i++) ++p;
+    if(p>=n) return false;
+    const uint8_t al=b[p++];
+    if(al>64 || p+al+2>n) return false;
+    const uint16_t ap=p; p+=al;
+    if(b[p++]!=0x49 || p>=n) return false;
+    const uint8_t ll=b[p++];
+    if(ll>64 || p+ll>=n) return false;
+    const uint16_t lp=p; p+=ll;
+    if(b[p]!=0x4A) return false;
+    // Ensure these really are text fields, not coincidental binary markers.
+    for(uint16_t i=tp;i<tp+tl;i++) if(b[i]<0x20 || b[i]>0x7E) return false;
+    for(uint16_t i=ap;i<ap+al;i++) if(b[i]<0x20 || b[i]>0x7E) return false;
+    for(uint16_t i=lp;i<lp+ll;i++) if(b[i]<0x20 || b[i]>0x7E) return false;
+    char title[65]={},artist[65]={},album[65]={};
+    memcpy(title,b+tp,tl); memcpy(artist,b+ap,al); memcpy(album,b+lp,ll);
+    if (!title[0] || !artist[0] || !album[0]) return false;
+    // PQ transport currently caps each string at 30 bytes. Preserve the
+    // full decoded strings in debug output and clip only to storage capacity.
+    const bool changed=strcmp(pqAudioLiveStation,title)!=0 ||
+        strcmp(pqAudioArtist,artist)!=0 || strcmp(pqAudioAlbum,album)!=0;
+    strncpy(pqAudioLiveStation,title,sizeof(pqAudioLiveStation)-1);
+    pqAudioLiveStation[sizeof(pqAudioLiveStation)-1]=0;
+    strncpy(pqAudioArtist,artist,sizeof(pqAudioArtist)-1);
+    pqAudioArtist[sizeof(pqAudioArtist)-1]=0;
+    strncpy(pqAudioAlbum,album,sizeof(pqAudioAlbum)-1);
+    pqAudioAlbum[sizeof(pqAudioAlbum)-1]=0;
+    pqAudioHasMetadata=true;
+    pqAudioHasValidTitle=true;
+    pqAudioRecoveryAttempts=0;
+    pqAudioLoadingQueued=false;
+    pqAudioTitleCandidate[0]=0;
+    pqAudioCandidateDueMs=0;
+    pqAudioFullMetadataRxMs=millis();
+    if(changed) { pqAudioLivePending=true; pqAudioLiveDueMs=millis(); }
+    Serial.printf("[PQ AUDIO RADIO TRIPLET] title='%s' artist='%s' album='%s' changed=%d queued=%d\n",
+                  title,artist,album,(int)changed,(int)pqAudioLivePending);
+    return true;
+}
+
 static void finishRadioLongMessage()
 {
     if (!radioLongMessage.active)
@@ -3752,7 +4978,14 @@ static void finishRadioLongMessage()
     if (radioLongMessage.functionClass == 0x4C &&
         radioLongMessage.functionId == 0x55)
     {
-        char station[24] = {0};
+        // A valid typed title/artist/album triplet can begin with a perfectly
+        // printable title. Always attempt the complete grammar FIRST; the
+        // larger v0.5.9.6 station buffer otherwise masks these messages.
+        if (pqDecodeRadioTriplet(radioLongMessage.buffer, radioLongMessage.length)) {
+            resetBapLongMessage(radioLongMessage);
+            return;
+        }
+        char station[96] = {0};
         char frequency[12] = {0};
 
         // Capture-derived 0x55 layout:
@@ -3766,7 +4999,7 @@ static void finishRadioLongMessage()
 
         if (nameLength > 0 &&
             nameLength < sizeof(station) &&
-            (byte)(1 + nameLength) <= radioLongMessage.length)
+            (uint16_t)(1U + nameLength) <= radioLongMessage.length)
         {
             bool validName = true;
 
@@ -3830,14 +5063,33 @@ static void finishRadioLongMessage()
             }
         }
 
-        if (station[0] != '\0')
+        if (station[0] != '\0' && strcmp(station,"Not Provided") != 0)
         {
+            // The 0x55 station-name field can also contain a track title.
+            // In this case the complete artist/album triplet may not exist.
+            Serial.printf("[PQ AUDIO SOURCE 55] title='%s' originalLen=%u; separate artist/album not guaranteed\n",
+                station,(unsigned)nameLength);
+            // A track title may arrive as the standalone RADIO Station field before
+            // the 0x48/0x49/0x4A metadata triplet. Do not lock it out forever.
+            // Existing full metadata wins if it has the same title.
+            if (strncmp(pqAudioLiveStation,station,sizeof(pqAudioLiveStation)-1)!=0 &&
+                strncmp(pqAudioTitleCandidate,station,sizeof(pqAudioTitleCandidate)-1)!=0) {
+                strncpy(pqAudioTitleCandidate,station,sizeof(pqAudioTitleCandidate)-1);
+                pqAudioTitleCandidate[sizeof(pqAudioTitleCandidate)-1]='\0';
+                pqAudioCandidateSeenMs=millis();
+                pqAudioCandidateDueMs=millis()+PQ_AUDIO_TITLE_GRACE_MS;
+                Serial.printf("[PQ AUDIO CANDIDATE] title='%s' bytes=%u%s (wait for triplet)\n",
+                    pqAudioTitleCandidate,(unsigned)nameLength,
+                    nameLength>=sizeof(pqAudioTitleCandidate)?" TRUNCATED_FOR_PQ":"");
+            }
             Serial.print(F("[RADIO] Station: "));
             Serial.println(station);
         }
 
         if (frequency[0] != '\0')
         {
+            strncpy(pqAudioLiveFrequency,frequency,sizeof(pqAudioLiveFrequency)-1);
+            pqAudioLiveFrequency[sizeof(pqAudioLiveFrequency)-1]='\0';
             Serial.print(F("[RADIO] Frequency: "));
             Serial.print(frequency);
             Serial.println(F(" MHz"));
@@ -3845,6 +5097,15 @@ static void finishRadioLongMessage()
 
         if (station[0] == '\0' && frequency[0] == '\0')
         {
+            // Complete metadata can arrive here without any [MEDIA UPDATE].
+            // Decode and queue it immediately; retain printable debug output.
+            if(!pqDecodeRadioTriplet(radioLongMessage.buffer,radioLongMessage.length)) {
+                Serial.printf("[PQ AUDIO TRIPLET MISS] id=%08lX bytes=%u (raw follows)\n",
+                    (unsigned long)radioLongMessage.canId,(unsigned)radioLongMessage.length);
+                const uint16_t count=min((int)radioLongMessage.length,160);
+                for(byte j=0;j<count;j++) Serial.printf("%02X ",radioLongMessage.buffer[j]);
+                Serial.println();
+            }
             printPrintableRuns(
                 F("[RADIO] Text: "),
                 radioLongMessage.buffer,
@@ -4024,6 +5285,7 @@ void appendMediaBytes(const byte *data, byte startIndex, byte dlc)
     {
         if (mediaBufferLength >= sizeof(mediaBuffer))
         {
+            Serial.printf("[PQ AUDIO MQB OVERFLOW] media=%u max=%u frame dropped\n", (unsigned)mediaBufferLength, (unsigned)sizeof(mediaBuffer));
             resetMediaMetadata();
             return;
         }
@@ -4112,10 +5374,18 @@ void updatePqMediaTx() {
     uint8_t d[8]={};
     uint8_t dlc=0, chunk=0;
     if (pqMediaQueuedOffset==0) {
-        d[0]=0x80; d[1]=pqMediaQueuedLength;
-        chunk=min((int)pqMediaQueuedLength,6);
-        memcpy(d+2,pqMediaQueued,chunk);
-        dlc=2+chunk;
+        // KiSim BAP framing: 0x8000|application_data_length (excluding BAP header),
+        // then the 2-byte BAP header, then the FIRST FOUR data bytes.
+        // pqMediaQueued[0..1] = 4C 55 (LSG 0x31, Status fct 0x15).
+        if (pqMediaQueuedLength < 2) { pqMediaPending=false; ++pqMediaRejectCount; return; }
+        const uint16_t applicationLength = pqMediaQueuedLength - 2;
+        d[0] = 0x80 | ((applicationLength >> 8) & 0x0F);
+        d[1] = applicationLength & 0xFF;
+        chunk = min((int)applicationLength, 4);
+        memcpy(d+2, pqMediaQueued, 2);  // BAP header
+        memcpy(d+4, pqMediaQueued+2, chunk);
+        dlc = 4 + chunk;
+        chunk += 2; // consumed bytes from queued buffer, including BAP header
     } else {
         if (pqMediaQueuedSequence>=16) {pqMediaPending=false; ++pqMediaRejectCount;return;}
         d[0]=0xC0 | pqMediaQueuedSequence;
@@ -4123,10 +5393,19 @@ void updatePqMediaTx() {
         memcpy(d+1,pqMediaQueued+pqMediaQueuedOffset,chunk);
         dlc=1+chunk;
     }
-    if (!sendPqFrame(0x66C,dlc,d)) { pqMediaPending=false; ++pqMediaRejectCount; return; }
+    if (!sendPqFrame(0x66C,dlc,d)) {
+        pqMediaPending=false; ++pqMediaRejectCount; ++pqAudioTxAbortCount;
+        Serial.printf("[PQ AUDIO TX FAIL] id=66C fragment=%u reject=%lu\n",(unsigned)pqMediaQueuedSequence,(unsigned long)pqMediaRejectCount);
+        // Force a retry of the current metadata on a subsequent pass.
+        pqAudioLivePending=true;
+        pqAudioLiveLastSent[0]='\0';
+        pqAudioLiveDueMs=now+600UL;
+        return;
+    }
     pqMediaQueuedOffset += chunk;
     if (pqMediaQueuedOffset>=pqMediaQueuedLength) {
-        pqMediaPending=false; ++pqMediaTxCount;
+        pqMediaPending=false; ++pqMediaTxCount; ++pqAudioTxCompleteCount;
+        Serial.printf("[PQ AUDIO TX DONE] 0x66C fragments=%u total=%lu\n",(unsigned)(pqMediaQueuedSequence+1),(unsigned long)pqAudioTxCompleteCount);
     } else {
         if (pqMediaQueuedOffset!=chunk) ++pqMediaQueuedSequence;
         pqMediaNextMs=now+3;
@@ -4252,9 +5531,31 @@ void tryPrintMediaMetadata()
     // MQB layout title/artist/album; PQ observed 0x66C layout artist/title/third.
     // Do not transmit unless both pqmedia and pqtx were enabled by operator.
     if (pqRadioReplayEnabled && pqRadioLastConfigMs == 0) sendPqRadioSetup(true);
-    sendPqMediaText(&mediaBuffer[titlePos],titleLen,
-                    &mediaBuffer[artistPos],artistLen,
-                    &mediaBuffer[albumPos],albumLen);
+    // Preserve the verified three-field decoding, but serialize through the live queue.
+    // Prevent a transient Bluetooth device label from overwriting active music metadata:
+    // only complete typed 0x48/0x49/0x4A triplets are accepted.
+    if (titleLen>0 && titleLen<sizeof(pqAudioLiveStation)) {
+        memcpy(pqAudioLiveStation,&mediaBuffer[titlePos],titleLen);
+        pqAudioLiveStation[titleLen]='\0';
+        const size_t artistN=min((size_t)artistLen,sizeof(pqAudioArtist)-1);
+        memcpy(pqAudioArtist,&mediaBuffer[artistPos],artistN);
+        pqAudioArtist[artistN]='\0';
+        const size_t albumN=min((size_t)albumLen,sizeof(pqAudioAlbum)-1);
+        memcpy(pqAudioAlbum,&mediaBuffer[albumPos],albumN);
+        pqAudioAlbum[albumN]='\0';
+        pqAudioHasMetadata=(artistLen>0 && albumLen>0);
+        pqAudioHasValidTitle=true;
+        if (pqAudioHasMetadata) pqAudioRecoveryAttempts=0;
+        pqAudioFullMetadataRxMs=pqAudioHasMetadata ? millis() : 0;
+        pqAudioTitleCandidate[0]='\0';
+        pqAudioCandidateDueMs=0;
+        pqAudioLoadingQueued=false;
+        // Structured triplet supersedes the boot placeholder and phone labels immediately.
+        pqAudioLivePending=true;
+        pqAudioLiveLastSent[0]='\0';
+        pqAudioLiveDueMs=millis();
+        Serial.printf("[PQ AUDIO META] title='%s' artist='%s' album='%s' queued\n",pqAudioLiveStation,pqAudioArtist,pqAudioAlbum);
+    }
 
     resetMediaMetadata();
 }
@@ -4753,6 +6054,119 @@ void processCommand(String command)
     command.trim();
     command.toLowerCase();
 
+    if(command == "pqphone trace on" || command == "pqphone trace off") {
+        pqPhoneTraceEnabled=(command=="pqphone trace on");
+        Serial.printf("[PQ PHONE KI] trace %s; passive only, no CAN transmission\n",pqPhoneTraceEnabled?"ON":"OFF");return;
+    }
+    if(command == "pqphone trace reset") {
+        pqPhoneTraceRx=0;pqPhoneTraceLong=0;pqPhoneTraceLastMs=0;pqPhoneTraceLastFn=0xFF;
+        for(uint8_t i=0;i<64;i++) pqPhoneTraceFunctionCount[i]=0;
+        Serial.println(F("[PQ PHONE KI] counters reset"));return;
+    }
+    if(command == "pqphone trace status") {
+        Serial.printf("[PQ PHONE KI] enabled=%u rx=%lu long=%lu lastFn=%02X session=%u sessionReq=%lu sessionTx=%lu sessionErr=%lu\n",
+          (unsigned)pqPhoneTraceEnabled,(unsigned long)pqPhoneTraceRx,(unsigned long)pqPhoneTraceLong,
+          (unsigned)pqPhoneTraceLastFn,(unsigned)pqPhoneSessionEnabled,(unsigned long)pqPhoneSessionRequestCount,
+          (unsigned long)pqPhoneSessionResponseCount,(unsigned long)pqPhoneSessionTxErrors);
+        Serial.print(F("[PQ PHONE KI] fct counts:"));
+        for(uint8_t i=0;i<64;i++) if(pqPhoneTraceFunctionCount[i]) Serial.printf(" %02X=%lu",i,(unsigned long)pqPhoneTraceFunctionCount[i]);
+        Serial.println();return;
+    }
+    if(command == "pqphone oem on") {
+        pqPhoneSessionEnabled=false;
+        pqMusicFunctionReplayEnabled=true;
+        pqMusicAutoReplayEnabled=true;
+        pqPhoneProbeEnabled=false;
+        pqPhoneScreenProtectionUntilMs=0;
+        pqPhoneOemHoldSeenD5=false;
+        pqPhoneOemHoldSawSelection=false;
+        pqPhoneOemHoldReplayPending=false;
+        pqPhoneOemHoldScreenActive=false;
+        pqPhoneOemHoldRefreshCount=0;
+        pqPhoneOemHoldD3Count=0;
+        pqPhoneOemHoldD5Count=0;
+        pqPhoneOemHoldLastScreenMs=millis();
+        pqPhoneOemMenuEnabled=true;
+        pqPhoneOemMenuActive=false;
+        pqPhoneOemMenuStep=0;
+        pqPhoneOemMenuDue=millis()+1500;
+        Serial.println(F("[PQ PHONE OEM] QUEUED: full PQ25 phone session + display text; does NOT replace Navi/Audio FunctionLists"));
+        return;
+    }
+    if(command == "pqphone oem off") {
+        pqPhoneOemMenuEnabled=false;pqPhoneOemMenuActive=false;
+        pqPhoneOemHoldReplayPending=false;pqPhoneOemHoldScreenActive=false;
+        Serial.println(F("[PQ PHONE OEM] OFF"));return;
+    }
+    if(command == "pqphone hold on") {
+        pqPhoneOemHoldEnabled=true;
+        Serial.println(F("[PQ PHONE HOLD] ON; bounded D3-triggered D4 refresh"));return;
+    }
+    if(command == "pqphone hold off") {
+        pqPhoneOemHoldEnabled=false;
+        pqPhoneOemHoldReplayPending=false;
+        // In-flight D4 MUST finish to avoid truncated transport. Disable after completion.
+        Serial.println(F("[PQ PHONE HOLD] OFF; no future D4 refresh"));return;
+    }
+    if(command == "pqphone hold status") {
+        Serial.printf("[PQ PHONE HOLD] enabled=%d ackD5=%d selectD3=%d d3=%lu d5=%lu refresh=%u/12 active=%d queued=%d tx=%lu errors=%lu\n",
+          (int)pqPhoneOemHoldEnabled,(int)pqPhoneOemHoldSeenD5,(int)pqPhoneOemHoldSawSelection,
+          (unsigned long)pqPhoneOemHoldD3Count,(unsigned long)pqPhoneOemHoldD5Count,
+          (unsigned)pqPhoneOemHoldRefreshCount,(int)pqPhoneOemHoldScreenActive,
+          (int)pqPhoneOemHoldReplayPending,(unsigned long)pqPhoneOemHoldTx,
+          (unsigned long)pqPhoneOemHoldTxErrors);return;
+    }
+    if(command == "pqphone oem status") {
+        Serial.printf("[PQ PHONE OEM] enabled=%d active=%d frame=%u/%u tx=%lu errors=%lu runs=%lu\n",
+         (int)pqPhoneOemMenuEnabled,(int)pqPhoneOemMenuActive,(unsigned)pqPhoneOemMenuStep,
+         (unsigned)pqPhoneOemMenuCount,(unsigned long)pqPhoneOemMenuSent,
+         (unsigned long)pqPhoneOemMenuErrors,(unsigned long)pqPhoneOemMenuRuns);return;
+    }
+    if(command == "pqphone session on") {
+        Serial.println(F("[PQ PHONE SESSION] BLOCKED v27: replaces critical 66F FunctionList and removes Navi. Use pqphone oem on instead."));
+        return;
+        // legacy session left unreachable for reference
+
+        pqPhoneSessionEnabled=true;
+        pqPhoneTraceEnabled=true; // Instrument requests during opt-in session experiment.
+        pqPhoneProbeEnabled=false;
+        // Keep shared music engine alive for 0x66C Radio and 0x67D NAVI.
+        pqMusicFunctionReplayEnabled=true;
+        pqMusicAutoReplayEnabled=true;
+        pqMusicPendingMask=(pqMusicPendingMask & 0x06) | 0x06;
+        if(pqMusicActiveGroup==0) pqMusicActiveGroup=-1;
+        pqMusicAutoPending=false;
+        pqPhoneSessionPending=0x13; // C1 GetAll + C2 + C3
+        pqPhoneSessionC1Step=0;
+        pqPhoneSessionListStep=0;pqPhoneSessionNextMs=millis()+250;
+        Serial.println(F("[PQ PHONE SESSION] ON: only 66F replaced, 66C Radio + 67D NAVI maintained"));return;
+    }
+    if(command == "pqphone session off") {
+        pqPhoneSessionEnabled=false;pqPhoneSessionPending=0;pqPhoneSessionListStep=0;pqPhoneSessionC1Step=0;
+        pqMusicFunctionReplayEnabled=true; pqMusicAutoReplayEnabled=true;
+        pqMusicPendingMask |= 0x01; // Restore OEM 66F group for next scheduler pass.
+        Serial.println(F("[PQ PHONE SESSION] OFF; restore normal boot with pqmusic on / pqmusic auto on"));return;
+    }
+    if(command == "pqphone session status") {
+        Serial.printf("[PQ PHONE SESSION] enabled=%u pending=%02X req=%lu tx=%lu err=%lu flStep=%u\n",
+          (unsigned)pqPhoneSessionEnabled,(unsigned)pqPhoneSessionPending,(unsigned long)pqPhoneSessionRequestCount,
+          (unsigned long)pqPhoneSessionResponseCount,(unsigned long)pqPhoneSessionTxErrors,(unsigned)pqPhoneSessionListStep);return;
+    }
+    if(command == "pqphone on" || command == "pqphone init" || command == "pqphone off") {
+        if(pqPhoneSessionEnabled && command!="pqphone off") { Serial.println(F("[PQ PHONE] session mode active; use pqphone session off first")); return; }
+        pqPhoneProbeEnabled=(command != "pqphone off");
+        pqPhoneTransferActive=false;
+        pqPhoneProbeStep=0; pqPhoneProbeNextMs=millis()+250UL;
+        Serial.printf("[PQ PHONE INIT] %s; OEM capture one-shot, no simulated pairing/call\n",pqPhoneProbeEnabled?"QUEUED":"OFF");
+        return;
+    }
+    if(command == "pqphone status") {
+        Serial.printf("[PQ PHONE INIT] queued=%u active=%u sent=%lu errors=%lu step=%u/%u runs=%lu ignition=%u gateway=%u\n",
+            (unsigned)pqPhoneProbeEnabled,(unsigned)pqPhoneTransferActive,(unsigned long)pqPhoneProbeSent,
+            (unsigned long)pqPhoneProbeErrors,(unsigned)pqPhoneProbeStep,(unsigned)pqPhoneBootCount,
+            (unsigned long)pqPhoneProbeRuns,(unsigned)pqIgnitionState,(unsigned)simulateGatewayEnabled);
+        return;
+    }
     if (command == "pqmonitor off") { pqMonitorMode=0; Serial.println(F("[PQ MON] OFF")); return; }
     if (command == "pqmonitor all" || command == "pqmonitor changes") {
         pqMonitorMode = command == "pqmonitor all" ? 1 : 2;
@@ -4782,6 +6196,67 @@ void processCommand(String command)
                       pqMonitorMode,pqMonitorFilterId,(unsigned long)pqMonitorPrinted,
                       (unsigned long)pqMonitorUnchanged,(unsigned long)pqMonitorOverflow,pqTxEnabled); return;
     }
+    if(command == "pqtext status") { Serial.printf("[PQ AUDIO TEST] enabled=%u pending=%u queued=%lu mediaTX=%lu rejects=%lu naviFct16=%lu\n", (unsigned)pqTextTestEnabled,(unsigned)pqTextTestPending,(unsigned long)pqTextTestAttempts,(unsigned long)pqMediaTxCount,(unsigned long)pqMediaRejectCount,(unsigned long)pqNaviFct16Requests);return; }
+    if(command == "pqtext on" || command == "pqtext off") { pqTextTestEnabled=(command=="pqtext on"); if(!pqTextTestEnabled) pqTextTestPending=false; Serial.printf("[PQ AUDIO TEST] %s\n",pqTextTestEnabled?"ON":"OFF");return; }
+    if(command == "pqtext test" || command == "pqaudio test") {pqTextTestEnabled=true; pqTextTestPending=true; pqTextTestDueMs=millis(); Serial.println(F("[PQ AUDIO KISIM] one-shot experiment queued (BAP fct=0x15); disable with pqtext off"));return;}
+    if (command == "pqaudio live on" || command == "pqaudio live off") {
+        pqAudioLiveEnabled=(command=="pqaudio live on");
+        if (pqAudioLiveEnabled && pqAudioLiveStation[0]) {pqAudioLivePending=true;pqAudioLiveLastSent[0]='\0';pqAudioLiveDueMs=millis();}
+        Serial.printf("[PQ AUDIO LIVE] %s\n",pqAudioLiveEnabled?"ON":"OFF");return;
+    }
+    if (command == "pqaudio live status") {
+        Serial.printf("[PQ AUDIO LIVE] enabled=%u pending=%u station='%s' freq='%s' last='%s' updates=%lu rejects=%lu asciiAccepted=%lu asciiIgnored=%lu\n",
+           (unsigned)pqAudioLiveEnabled,(unsigned)pqAudioLivePending,pqAudioLiveStation,pqAudioLiveFrequency,
+           pqAudioLiveLastSent,(unsigned long)pqAudioLiveUpdates,(unsigned long)pqAudioLiveFailed,
+           (unsigned long)pqAudioAsciiAccepted,(unsigned long)pqAudioAsciiIgnored);return;
+    }
+    if(command == "pqnavi live on" || command == "pqnavi live off") {
+        pqNaviLiveEnabled=(command=="pqnavi live on");
+        pqNaviLiveStreetFrameCount=0;
+        pqNaviLiveStreetDueMs=0;
+        Serial.printf("[PQ NAVI LIVE] %s\n",pqNaviLiveEnabled?"ON":"OFF"); return;
+    }
+    if(command == "pqnavi live status") {
+        Serial.printf("[PQ NAVI LIVE] enabled=%u street='%s' streetSent=%lu compass=%02X %02X %02X compassValid=%u compassSent=%lu errors=%lu\n",
+            (unsigned)pqNaviLiveEnabled,pqMqbCurrentStreet,(unsigned long)pqNaviLiveStreetSent,
+            pqNaviHeading[0],pqNaviHeading[1],pqNaviHeading[2],(unsigned)pqNaviHeadingValid,
+            (unsigned long)pqNaviLiveHeadingSent,(unsigned long)pqNaviLiveErrors);return;
+    }
+    if(command == "pqnavi props on" || command == "pqnavi props off") {
+       pqNaviPropertiesEnabled=(command=="pqnavi props on");
+       pqNaviPropertyNextMs=0;
+       Serial.printf("[PQ NAVI PROP] %s\n",pqNaviPropertiesEnabled?"ON":"OFF");return;
+    }
+    if(command == "pqnavi street status") {
+        Serial.printf("[PQ NAVI STREET] road='%s' ageMs=%lu updates=%lu; PQ TX=NOT_MAPPED\n",
+            pqMqbCurrentStreet,(unsigned long)(pqMqbStreetLastRxMs?millis()-pqMqbStreetLastRxMs:0),
+            (unsigned long)pqMqbStreetUpdates);
+        Serial.printf("[PQ NAVI COMPASS] MQB candidate frames=%lu; auto heading=AWAITING_MAPPING\n",
+            (unsigned long)pqMqbCompassProbeCount);
+        return;
+    }
+    if(command == "pqnavi props status") {
+       Serial.printf("[PQ NAVI PROP] enabled=%u tx=%lu errors=%lu step=%u\n",
+          (unsigned)pqNaviPropertiesEnabled,(unsigned long)pqNaviPropertyTx,
+          (unsigned long)pqNaviPropertyErrors,(unsigned)pqNaviPropertyStep);return;
+    }
+    if (command == "pqnavi recover on" || command == "pqnavi recover off") {
+        pqNaviRecoveryEnabled=(command=="pqnavi recover on");
+        if(!pqNaviRecoveryEnabled) pqNaviRecoveryPending=false;
+        Serial.printf("[PQ NAVI RECOVERY] %s\n",pqNaviRecoveryEnabled?"ON":"OFF");return;
+    }
+    if (command == "pqnavi recover status") {
+        Serial.printf("[PQ NAVI RECOVERY] enabled=%u pending=%u requests=%lu recovered=%lu last=%lu\n",
+            (unsigned)pqNaviRecoveryEnabled,(unsigned)pqNaviRecoveryPending,(unsigned long)pqNaviFct16Requests,
+            (unsigned long)pqNaviRecoveryCount,(unsigned long)pqNaviRecoveryLastMs);return;
+    }
+    if(command == "pqnavi status") {Serial.printf("[PQ NAVI] fct16 requests=%lu; no undocumented heartbeat injected\n",(unsigned long)pqNaviFct16Requests);return;}
+    if(command == "pqbap smart status") { Serial.printf("[PQ BAP SMART] trace=%u req=%lu audio=%lu\n",(unsigned)pqBapSmartTrace,(unsigned long)pqBapSmartRequests,(unsigned long)pqBapSmartAudioRequests); return; }
+    if(command == "pqbap smart on" || command == "pqbap smart off") { pqBapSmartTrace=(command=="pqbap smart on"); Serial.printf("[PQ BAP SMART] %s\n",pqBapSmartTrace?"ON":"OFF"); return; }
+    if(command == "pqstate status") { Serial.printf("[PQ STATE] enabled=%d index=%u sent=%lu errors=%lu\n",pqOemStateReplayEnabled,pqOemStateIndex,(unsigned long)pqOemStateSent,(unsigned long)pqOemStateErrors); return; }
+    if(command == "pqstate on" || command == "pqstate off") { pqOemStateReplayEnabled=(command=="pqstate on"); Serial.printf("[PQ STATE] %s\n",pqOemStateReplayEnabled?"ON":"OFF"); return; }
+    if(command == "autodiag status") { Serial.printf("[AUTO DIAG] enabled=%d summary=10s tempTrace=%d musicTX=%lu musicErr=%lu tempTXok=%lu tempTXfail=%lu\n",autoDiagEnabled,mqbKombi02TraceEnabled,(unsigned long)pqMusicSent,(unsigned long)pqMusicFailed,(unsigned long)autoDiagMqbTempOk,(unsigned long)autoDiagMqbTempFail);return; }
+    if(command == "autodiag on" || command == "autodiag off") { autoDiagEnabled=(command=="autodiag on"); Serial.printf("[AUTO DIAG] %s\n",autoDiagEnabled?"ON":"OFF");return; }
     if (command == "pqbap on" || command == "pqbap off") { pqBapTraceEnabled=(command=="pqbap on"); Serial.printf("[PQ BAP] Trace %s; logs RX/TX 66C/66F/67C/67D; no automatic guessed responses\n",pqBapTraceEnabled?"ON":"OFF"); return; }
     if (command == "pqbapreply on" || command == "pqbapreply off") {
         pqBapReplyEnabled=(command=="pqbapreply on");
@@ -4795,7 +6270,31 @@ void processCommand(String command)
     }
     if (command == "pqbap status") { Serial.printf("[PQ BAP] trace=%d rx=%lu tx=%lu last_mfa=%03X/0x%02X at=%lu (ms)\n",pqBapTraceEnabled,(unsigned long)pqBapRxCounter,(unsigned long)pqBapTxCounter,pqBapLastRequestId,pqBapLastRequestHeader,(unsigned long)pqBapLastRequestMs); return; }
     if (command == "pqtemp on" || command == "pqtemp off") { pqOutsideFollow=(command=="pqtemp on"); if(pqOutsideFollow) pqOutsideLastRaw=0; Serial.printf("[PQ TEMP] 0x527 forwarding %s\n",pqOutsideFollow?"ON":"OFF"); return; }
+    if(command == "pqmusic status") { Serial.printf("[PQ MUSIC] enabled=%d auto=%d auto_pending=%d runs=%lu pending=0x%02X active=%d sent=%lu errors=%lu\n",pqMusicFunctionReplayEnabled,pqMusicAutoReplayEnabled,pqMusicAutoPending,(unsigned long)pqMusicAutoRuns,pqMusicPendingMask,pqMusicActiveGroup,(unsigned long)pqMusicSent,(unsigned long)pqMusicFailed); return; }
+    if(command == "pqmusic auto on") { pqMusicAutoReplayEnabled=true; Serial.println(F("[PQ MUSIC AUTO] ON (on next ignition cycle)")); return; }
+    if(command == "pqmusic auto off") { pqMusicAutoReplayEnabled=false; pqMusicAutoPending=false; Serial.println(F("[PQ MUSIC AUTO] OFF")); return; }
+    if(command == "pqmusic replay") { if(!simulateGatewayEnabled){Serial.println(F("[PQ MUSIC] gateway OFF"));return;} pqMusicPendingMask |= 0x07; Serial.println(F("[PQ MUSIC] all three lists queued")); return; }
+    if(command == "pqmusic on") { pqMusicFunctionReplayEnabled=true; Serial.println(F("[PQ MUSIC] OEM FunctionList request-replay ON")); return; }
+    if(command == "pqmusic off") { pqMusicFunctionReplayEnabled=false; pqMusicPendingMask=0;pqMusicActiveGroup=-1;Serial.println(F("[PQ MUSIC] OFF"));return; }
+    if(command == "mqbtemp quality on") { mqbTempQualityTestEnabled=true; Serial.println(F("[MQB TEMP] DBC quality bit test ON"));return; }
+    if(command == "mqbtemp quality off") { mqbTempQualityTestEnabled=false; Serial.println(F("[MQB TEMP] quality bit test OFF"));return; }
+    if(command == "mqbtemp status") { Serial.printf("[MQB TEMP] txlog=%d pqtemp=%.1fC raw=%02X quality_test=%d\n",mqbKombi02TraceEnabled,benchData.outsideTemperatureC,pqOutsideLastRaw,mqbTempQualityTestEnabled); return; }
+    if(command == "mqbtemp on") { mqbKombi02TraceEnabled=true; Serial.println(F("[MQB TEMP] TX log ON"));return; }
+    if(command == "mqbtemp off") { mqbKombi02TraceEnabled=false; Serial.println(F("[MQB TEMP] TX log OFF"));return; }
     if (command == "pqtemp status") { const unsigned long age=pqOutsideLastMs?millis()-pqOutsideLastMs:0; Serial.printf("[PQ TEMP] enabled=%d seen=%lu raw=0x%02X temp=%.1f C age_ms=%lu fresh=%d tx=0x6B7 via existing scheduler\n",pqOutsideFollow,(unsigned long)pqOutsideCount,pqOutsideLastRaw,benchData.outsideTemperatureC,age,(bool)(pqOutsideLastMs && age<=PQ_OUTSIDE_TIMEOUT_MS)); return; }
+    if(command == "pqwake status") {
+        Serial.printf("[PQ WAKE] known=%u ignition=%u gateway=%u shutdown=%u last531=%02X age531=%lums light470=%02X lightEvents=%lu\n",
+            (unsigned)pqIgnitionKnown,(unsigned)pqIgnitionState,(unsigned)simulateGatewayEnabled,
+            (unsigned)mibShutdownPending,(unsigned)pqLast531Raw,
+            (unsigned long)(pqLast531?millis()-pqLast531:0),(unsigned)pqLightRaw,
+            (unsigned long)pqLightWakeEvents);
+        return;
+    }
+    if(command == "pqnavi roads") {
+        Serial.printf("[PQ NAVI ROADS] current(93)='%s' next(94)='%s' sent=%lu\n",
+            pqMqbCurrentStreet,pqMqbNextStreet,(unsigned long)pqNaviLiveStreetSent);
+        return;
+    }
     if (command == "pqradio on") { pqRadioReplayEnabled = true; pqRadioLastConfigMs=0; Serial.println(F("[PQ RADIO] Capture replay ARMED; requires pqmedia on + pqtx on; no original PQ radio on same bus")); return; }
     if (command == "pqradio off") { pqRadioReplayEnabled=false; Serial.println(F("[PQ RADIO] Capture replay OFF")); return; }
     if (command == "pqradio replay") { if (!pqRadioReplayEnabled) { Serial.println(F("[PQ RADIO] First use pqradio on")); return; } sendPqRadioSetup(true); return; }
@@ -4889,6 +6388,16 @@ void processCommand(String command)
         return;
     }
 
+    if (command == "diagbridge on") { diagBridgeEnabled = true; Serial.println(F("[DIAG] PQ<->MQB 0x700..0x7FF bridge ON")); return; }
+    if (command == "diagbridge off") { diagBridgeEnabled = false; Serial.println(F("[DIAG] bridge OFF")); return; }
+    if (command == "diagbridge" || command == "diagbridge status") {
+        Serial.printf("[DIAG] bridge=%u spoofF197=%u PQ->MQB=%lu MQB->PQ=%lu errors=%lu suppressed=%lu\n",
+            (unsigned)diagBridgeEnabled, (unsigned)diagIdentitySpoofEnabled,
+            (unsigned long)diagBridgePqToMqb, (unsigned long)diagBridgeMqbToPq,
+            (unsigned long)diagBridgeTxErrors, (unsigned long)diagBridgeSuppressed);
+        return;
+    }
+
     if (command == "diagspoof on")
     {
         diagIdentitySpoofEnabled = true;
@@ -4896,7 +6405,7 @@ void processCommand(String command)
 
         Serial.println(F("[DIAG] F197 component spoof = ON"));
         Serial.println(F("[DIAG] Component = MQB-PQ-BRIDGE"));
-        Serial.println(F("[DIAG] Warning: single-CAN bench mode only."));
+        Serial.println(F("[DIAG] F197 intercepted on PQ CAN; original 5F response suppressed during spoof."));
         return;
     }
 
@@ -5960,12 +7469,14 @@ void printHelp()
     Serial.println(F("enginewarn/airbaglamp/steeringlamp on/off"));
     Serial.println(F("statuswatch on/off | bcprov on/off (legacy 0x27)"));
     Serial.println(F("bap0f on/off/status (Polo 6C LSG 0x0F snapshots)"));
-    Serial.println(F("diagspoof on/off | diagspoof  (VCDS F197 bench test)"));
+    Serial.println(F("diagbridge on/off/status (PQ<->MQB diagnostic 0x700..0x7FF, default ON)"));
+    Serial.println(F("diagspoof on/off | diagspoof (PQ-side DID F197 default ON)"));
     Serial.println(F("bctrip <km>  (store only; TX disabled until 0x27 mapping is confirmed)"));
     Serial.println(F("monitor all/rx/tx/diag/off"));
     Serial.println(F("pqradio on/off/replay/status | pqmedia on/off/status | pqtx on/off (all ON at startup)"));
     Serial.println(F("pqbapreply on/off/status | pqbap on/off/status (BAP reply experiment)"));
     Serial.println(F("pqbap on/off/status | pqtemp on/off/status"));
+    Serial.println(F("autodiag on/off/status (compact diagnostics default ON)"));
     Serial.println(F("canstats"));
     Serial.println(F("state | messages | mark | help"));
     Serial.println();

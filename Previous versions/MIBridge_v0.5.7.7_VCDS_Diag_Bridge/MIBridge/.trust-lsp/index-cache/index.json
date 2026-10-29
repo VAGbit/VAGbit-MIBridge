@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "entries": {
+    "c:\\Users\\Lenovo\\Desktop\\MIB_TOOLBOX\\VAGbit\\VAGbit MIBridge\\Previous versions\\MIBridge_v0.5.7.7_VCDS_Diag_Bridge\\MIBridge\\src\\config.st": {
+      "hash": 7104529962040819722,
+      "size": 178,
+      "mtime": 1793135055,
+      "content": "CONFIGURATION Config\nRESOURCE MainRes ON PLC\n    TASK MainTask (INTERVAL := T#10ms, PRIORITY := 1);\n    PROGRAM MainInstance WITH MainTask : Main;\nEND_RESOURCE\nEND_CONFIGURATION\n"
+    },
+    "c:\\Users\\Lenovo\\Desktop\\MIB_TOOLBOX\\VAGbit\\VAGbit MIBridge\\Previous versions\\MIBridge_v0.5.7.7_VCDS_Diag_Bridge\\MIBridge\\src\\Main.st": {
+      "hash": 4057358695646405718,
+      "size": 25,
+      "mtime": 1793135055,
+      "content": "PROGRAM Main\nEND_PROGRAM\n"
+    }
+  }
+}
