@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include "driver/twai.h"
+#include "esp_system.h"
 #include <SPI.h>
 #include <mcp2515.h>
 
@@ -8,7 +9,7 @@
 #include <Update.h>
 #include <ArduinoOTA.h>
 
-#define VAGBIT_FIRMWARE_VERSION "1.1.14-mibridge-t2can-0.5.9.3"
+#define VAGBIT_FIRMWARE_VERSION "1.1.14-mibridge-t2can-0.5.9.36"
 #define VAGBIT_UPDATE_CHANNEL "development"
 // This must remain 0 for beta and customer builds.
 #define VAGBIT_ALLOW_UNAUTHENTICATED_PROVISIONING 0
@@ -86,6 +87,13 @@ uint8_t pqOffVotes = 0;
 // Starter/cranking guard: PQ 0x531[0] bit7 has been observed during terminal transitions.
 uint32_t pqCrankHoldUntilMs = 0;
 uint32_t pqOffCandidateSinceMs = 0;
+// The 0xC1 light-only value can follow ignition OFF on PQ25.
+uint32_t pqLightOnlySinceMs = 0;
+static constexpr uint32_t PQ_LIGHT_ONLY_OFF_CONFIRM_MS = 4000UL;
+static constexpr uint32_t PQ_TERMINAL_LOST_FAILSAFE_MS = 10000UL;
+// Preserve OEM Phone operation without any Serial Monitor commands.
+static bool pqPhoneOemAutoEnabled = true;
+
 static constexpr uint32_t PQ_CRANK_HOLD_MS = 1500;
 static constexpr uint32_t PQ_OFF_CONFIRM_MS = 750;
 static constexpr uint32_t PQ_IGNITION_ON_CONFIRM_FRAMES = 3;
@@ -171,7 +179,7 @@ uint32_t pqMediaRejectCount = 0;
 // PQ BAP tracing: diagnostics only; no guessed responses sent by default.
 bool pqBapTraceEnabled = false; // High-volume diagnostics remain opt-in
 // Compact diagnostic capture is ON at boot; detailed PQBAP stream stays opt-in.
-bool autoDiagEnabled = true;
+bool autoDiagEnabled = false; // Enable via autodiag on when connected for troubleshooting.
 uint32_t autoDiagLastSummaryMs = 0;
 uint32_t autoDiagLastMusicSent = 0, autoDiagLastMusicFailed = 0;
 uint32_t autoDiagLastMqbTempOk = 0, autoDiagLastMqbTempFail = 0;
@@ -186,7 +194,7 @@ uint8_t pqBapLastRequestHeader = 0;
 
 // BAP protocol-level analysis, based on Dietmann PQ notes (header: opcode bits 6..4).
 // These are request observations, not guessed application-layer commands.
-bool pqBapSmartTrace = true;
+bool pqBapSmartTrace = false; // Keep verbose BAP request tracing off during standalone operation.
 uint32_t pqBapSmartRequests = 0, pqBapSmartAudioRequests = 0;
 uint32_t pqBapSmartLastPrintMs = 0;
 // Navi recovery request detector: only arms a bounded OEM FunctionList replay.
@@ -424,7 +432,6 @@ static constexpr uint8_t PQ_BAP_REPLY_CAPACITY=12;
 struct PqBapReply { uint16_t id; uint8_t dlc; uint8_t d[8]; uint32_t due; };
 PqBapReply pqBapReplyQueue[PQ_BAP_REPLY_CAPACITY];
 uint8_t pqBapReplyHead=0, pqBapReplyTail=0, pqBapReplyCount=0;
-void observePqPhoneOemMenu(uint16_t id,uint8_t len,const uint8_t *b);
 void queuePqBapConfigReply(uint16_t id,uint8_t dlc,const uint8_t *b);
 void updatePqBapReplies();
 void sendPqRadioSetup(bool verbose);
@@ -1561,6 +1568,30 @@ void queuePqPhoneSessionRequest(uint16_t id,uint8_t len,const uint8_t *d) {
   if(pqPhoneSessionPending && (pqPhoneSessionRequestCount<=12 || pqPhoneSessionRequestCount%30==0))
     Serial.printf("[PQ PHONE SESSION RX] id=67C b=%02X %02X pending=%02X count=%lu\n",d[0],d[1],pqPhoneSessionPending,(unsigned long)pqPhoneSessionRequestCount);
 }
+// VAGBIT_PHONE_PERSISTENCE_V05935
+// A distinct persistent OEM Phone state, independent of the one-shot replay.
+static bool pqPhoneOemKeepaliveEnabled = false;
+static uint8_t pqPhoneOemKeepaliveStep = 0;
+static uint32_t pqPhoneOemKeepaliveDue = 0;
+static uint32_t pqPhoneOemKeepaliveTx = 0;
+static uint32_t pqPhoneOemKeepaliveErr = 0;
+static uint32_t pqPhoneOemD7Tx = 0;
+static bool pqPhoneOemD7Pending = false;
+static bool pqPhoneOemSegmentPending = false;
+static uint32_t pqPhoneOemD7LastTx = 0;
+// Interactive Phone page experiment. Disable with "pqphone uifix off".
+static bool pqPhoneUiFixEnabled = true;
+static bool pqPhoneD3ReplyPending = false;
+static uint8_t pqPhoneD3Reply[8] = {};
+static bool pqPhonePageRequested = false;
+static bool pqPhonePageTransferActive = false;
+static uint8_t pqPhonePageTransferStep = 0;
+static uint8_t pqPhoneCurrentPage = 1;
+static uint32_t pqPhoneLastPageRequestMs = 0;
+static uint32_t pqPhoneD3ReplyCount = 0;
+static uint32_t pqPhonePageTransferCount = 0;
+static uint32_t pqPhonePageRequestCount = 0;
+static uint32_t pqPhonePageLastSentMs = 0;
 bool pqMusicFunctionReplayEnabled = true;
 uint8_t pqMusicPendingMask = 0;
 int8_t pqMusicActiveGroup = -1;
@@ -1583,6 +1614,17 @@ static const PqMusicFrame pqMusicAudio[] = {
  {8,{0xC2,0x00,0x01,0x01,0x00,0x08,0x00,0x00}},
  {8,{0xC3,0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
  {8,{0xC4,0x00,0x00,0x00,0x00,0xFF,0xFF,0x01}},
+ {6,{0xC5,0x01,0x00,0x00,0x00,0x01}}
+};
+// The seven-frame 66F GetAll reply associated with the OEM Phone menu.
+// This differs from the other captured variant at C2/C3/C4.
+static const PqMusicFrame pqPhoneOemFunctionList[] = {
+ {8,{0x80,0x2C,0x4A,0xC1,0x03,0x00,0x2B,0x00}},
+ {8,{0xC0,0x03,0x01,0x08,0x00,0x78,0x01,0xFF}},
+ {8,{0xC1,0x00,0x00,0x00,0x00,0x00,0x0A,0x00}},
+ {8,{0xC2,0x00,0x03,0x01,0x00,0x08,0x00,0x02}},
+ {8,{0xC3,0x07,0x08,0x00,0x00,0x00,0x00,0x00}},
+ {8,{0xC4,0xFF,0x00,0x00,0x00,0xFF,0x00,0x01}},
  {6,{0xC5,0x01,0x00,0x00,0x00,0x01}}
 };
 static const PqMusicFrame pqMusicRadio[] = {
@@ -1618,7 +1660,6 @@ void queuePqMusicFunctionReplay(uint16_t id,uint8_t len,const uint8_t *d) {
  pqMusicPendingMask |= (1U << group);
  if(pqBapTraceEnabled) Serial.printf("[PQ MUSIC] queued FunctionList group=%d\n",group);
 }
-uint32_t pqPhoneScreenProtectionUntilMs=0; // temporary 66F-only collision guard
 void updatePqMusicFunctionReplay() {
  // Wait for the radio's OEM boot frames; schedule all three LSG function lists
  // exactly once per ignition cycle without depending on the cluster's requests.
@@ -1640,9 +1681,6 @@ void updatePqMusicFunctionReplay() {
  if(pqMusicActiveGroup<0) {
    if(!pqMusicPendingMask) return;
    for(uint8_t i=0;i<3;i++) if(pqMusicPendingMask&(1U<<i)) {
-     // Do not replay the 0x66F boot FunctionList on top of a displayed Phone screen.
-     // Other groups (0x66C audio and 0x67D navigation) remain schedulable.
-     if(i==0 && (int32_t)(now-pqPhoneScreenProtectionUntilMs)<0) continue;
      pqMusicActiveGroup=i; pqMusicPendingMask &= ~(1U<<i);
      pqMusicFrameIndex=0; pqMusicNextMs=now; break;
    }
@@ -1650,7 +1688,7 @@ void updatePqMusicFunctionReplay() {
  if((int32_t)(now-pqMusicNextMs)<0) return;
  const PqMusicFrame *frames;
  uint8_t count; uint16_t txId;
- if(pqMusicActiveGroup==0) { frames=pqMusicAudio; count=sizeof(pqMusicAudio)/sizeof(pqMusicAudio[0]);txId=0x66F; }
+ if(pqMusicActiveGroup==0) { frames=pqPhoneOemKeepaliveEnabled ? pqPhoneOemFunctionList : pqMusicAudio; count=sizeof(pqMusicAudio)/sizeof(pqMusicAudio[0]);txId=0x66F; }
  else if(pqMusicActiveGroup==1) { frames=pqMusicRadio; count=sizeof(pqMusicRadio)/sizeof(pqMusicRadio[0]);txId=0x66C; }
  else { frames=pqMusicNavi; count=sizeof(pqMusicNavi)/sizeof(pqMusicNavi[0]);txId=0x67D; }
  const PqMusicFrame &f=frames[pqMusicFrameIndex];
@@ -1722,12 +1760,29 @@ void updatePqBapReplies() {
     pqBapReplyHead=(pqBapReplyHead+1)%PQ_BAP_REPLY_CAPACITY;--pqBapReplyCount;
 }
 
+extern bool pqPhoneProbeEnabled;
+extern bool pqPhoneOemMenuEnabled;
+extern bool pqPhoneOemMenuActive;
+extern uint8_t pqPhoneOemMenuStep;
+extern uint32_t pqPhoneOemMenuDue;
 void applyPqIgnition(bool on)
 {
     if (pqIgnitionKnown && pqIgnitionState == on) return;
     pqIgnitionKnown = true;
     pqIgnitionState = on;
-    if (!on) { pqCrankHoldUntilMs = 0; pqOffCandidateSinceMs = 0; }
+    if (!on) {
+        pqCrankHoldUntilMs = 0;
+        pqOffCandidateSinceMs = 0;
+        pqLightOnlySinceMs = 0;
+        pqPhoneOemMenuEnabled = false;
+        pqPhoneOemMenuActive = false;
+        pqPhoneOemKeepaliveEnabled = false;
+        pqPhoneOemD7Pending = false;
+        pqPhoneOemSegmentPending = false;
+        pqPhoneD3ReplyPending = false;
+        pqPhonePageRequested = false;
+        pqPhonePageTransferActive = false;
+    }
     Serial.printf("[PQ] IGNITION %s -> MQB gateway %s\n", on ? "ON" : "OFF", on ? "START" : "SHUTDOWN");
     if (!on) {
         pqBapReplyCount=0; pqBapReplyHead=pqBapReplyTail=0;
@@ -1769,6 +1824,16 @@ void applyPqIgnition(bool on)
     }
     if(on && pqTextTestEnabled) { pqTextTestPending=true; pqTextTestDueMs=millis()+3500UL; }
     if (pqAutoIgnition) setGatewaySimulation(on);
+    if(on && pqPhoneOemAutoEnabled && pqAutoIgnition) {
+        pqPhoneSessionEnabled = false;
+        pqPhoneProbeEnabled = false;
+        pqPhoneOemKeepaliveEnabled = false;
+        pqPhoneOemMenuActive = false;
+        pqPhoneOemMenuEnabled = true;
+        pqPhoneOemMenuStep = 0;
+        pqPhoneOemMenuDue = millis() + 2000UL;
+        Serial.println(F("[PQ PHONE AUTO] OEM replay scheduled after ignition ON"));
+    }
 }
 
 // PQ tester -> MQB headunit, preserving ID, DLC, and ISO-TP bytes.
@@ -1807,6 +1872,8 @@ void forwardMqbDiagnostic(uint32_t id, bool extended, uint8_t n, const uint8_t *
     else ++diagBridgeTxErrors;
 }
 
+void queuePqPhoneOemRequest(uint16_t id, uint8_t len, const uint8_t *data);
+
 void onPqFrame(const struct can_frame &f)
 {
     if (f.can_id & CAN_EFF_FLAG) return; // Extended diagnostics not yet routed.
@@ -1818,7 +1885,7 @@ void onPqFrame(const struct can_frame &f)
     tracePqBap(id, f.can_dlc, b, false);
     pqBapDecodeRequest(id, f.can_dlc, b);
     tracePqPhoneConsumer(id,f.can_dlc,b);
-    observePqPhoneOemMenu(id,f.can_dlc,b);
+    queuePqPhoneOemRequest(id,f.can_dlc,b);
     queuePqPhoneSessionRequest(id,f.can_dlc,b);
     if(!pqPhoneSessionEnabled) queuePqBapConfigReply(id,f.can_dlc,b);
     queuePqMusicFunctionReplay(id,f.can_dlc,b);
@@ -1862,10 +1929,12 @@ void onPqFrame(const struct can_frame &f)
             pqOnVotes = min((int)pqOnVotes+1, 5);
             pqOffVotes = 0;
             pqOffCandidateSinceMs = 0;
+            pqLightOnlySinceMs = 0;
             pqCrankHoldUntilMs = 0;
             if (pqOnVotes >= PQ_IGNITION_ON_CONFIRM_FRAMES) applyPqIgnition(true);
         } else if (offCandidate) {
             pqOnVotes = 0;
+            pqLightOnlySinceMs = 0;
             pqOffVotes = min((int)pqOffVotes+1, 5);
             if (!pqOffCandidateSinceMs) pqOffCandidateSinceMs = now;
             const bool crankGuard = pqCrankHoldUntilMs &&
@@ -1879,8 +1948,16 @@ void onPqFrame(const struct can_frame &f)
             pqOnVotes = 0;
             pqOffVotes = 0;
             pqOffCandidateSinceMs = 0;
-            if (lightOrTransition && pqIgnitionKnown && pqIgnitionState)
-                pqCrankHoldUntilMs = now + PQ_CRANK_HOLD_MS;
+            // If a prior 0x531 timeout cleared pqIgnitionKnown, a sustained C1
+            // must still terminate the last accepted ON state.
+            if (lightOrTransition && pqIgnitionState) {
+                if (!pqLightOnlySinceMs) pqLightOnlySinceMs = now;
+                if (now - pqLightOnlySinceMs >= PQ_LIGHT_ONLY_OFF_CONFIRM_MS) {
+                    Serial.printf("[PQ FAILSAFE] 0x531 held 0x%02X for %lu ms; ignition OFF\n",
+                                  (unsigned)b[0], (unsigned long)(now-pqLightOnlySinceMs));
+                    applyPqIgnition(false);
+                }
+            } else pqLightOnlySinceMs = 0;
         }
         return;
     }
@@ -1967,13 +2044,20 @@ void pollPqCan()
         logPqReceive(frame);
         onPqFrame(frame);
     }
-    if (pqLast531 && (millis()-pqLast531)>1500) {
-        // Signal missing = UNKNOWN, never force ignition OFF or ON.
+    if (pqLast531 && (millis()-pqLast531)>1500UL) {
         if (pqIgnitionKnown) {
             pqIgnitionKnown = false;
             pqOnVotes=pqOffVotes=0;
             pqOffCandidateSinceMs=0;
-            Serial.println(F("[PQ] WARNING: 0x531 timeout: ignition unknown; holding last MQB state"));
+            pqLightOnlySinceMs=0;
+            Serial.println(F("[PQ] WARNING: 0x531 timeout; waiting for recovery, last state retained"));
+        }
+        // A missing terminal signal must not keep the MIB awake indefinitely.
+        // Require a much longer outage than any normal crank/terminal transition.
+        if (pqIgnitionState && millis()-pqLast531 >= PQ_TERMINAL_LOST_FAILSAFE_MS) {
+            Serial.printf("[PQ FAILSAFE] 0x531 missing for %lu ms; orderly ignition OFF\n",
+                          (unsigned long)(millis()-pqLast531));
+            applyPqIgnition(false);
         }
     }
     if (pqLastMfsw && (millis()-pqLastMfsw)>300) pqLastButton=0;
@@ -2613,14 +2697,16 @@ void setup()
 
     Serial.println();
     Serial.println(F("======================================"));
-    Serial.println(F("VAGbit MIBridge v0.5.9.29 OEM Phone Screen State Machine"));
+    Serial.println(F("VAGbit MIBridge v0.5.9.37 Standalone Stability Test"));
     Serial.println(F("ESP32-S3 / internal TWAI"));
     Serial.println(F("======================================"));
     Serial.println();
 
     initCan();
     initPqCan();
-    Serial.println(F("[AUTO DIAG] ON: music TX per segment, MQB 6B7 every 1s, 10s summary. Full PQ monitor OFF."));
+    Serial.println(F("[AUTO DIAG] Compact mode. Detailed logs enabled with autodiag on."));
+    Serial.printf("[BOOT HEALTH] reset=%d freeHeap=%lu minHeap=%lu\n", (int)esp_reset_reason(),
+                 (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap());
 #if !MIBRIDGE_DEV_COM_ONLY
     initNetwork();
     initWebUi();
@@ -2706,7 +2792,12 @@ void updatePqOemStateReplay() {
   const uint32_t now=millis();
   if ((int32_t)(now-pqOemStateNextMs)<0) return;
   const PqOemStateFrame &f=pqOemStateFrames[pqOemStateIndex];
-  if (pqPhoneSessionEnabled && f.id == 0x66F) { pqOemStateIndex=(pqOemStateIndex+1)%(sizeof(pqOemStateFrames)/sizeof(pqOemStateFrames[0])); pqOemStateNextMs=now+550; return; }
+  if ((pqPhoneSessionEnabled || pqPhoneOemKeepaliveEnabled) && f.id == 0x66F) {
+    // The persistent Phone provider owns 0x66F. Prevent contradictory D3 status.
+    pqOemStateIndex=(pqOemStateIndex+1)%(sizeof(pqOemStateFrames)/sizeof(pqOemStateFrames[0]));
+    pqOemStateNextMs=now+550;
+    return;
+  }
   if (sendPqFrame(f.id,f.dlc,f.d)) {
     ++pqOemStateSent;
     if (autoDiagEnabled && (pqOemStateSent<=5 || pqOemStateSent%60==0))
@@ -3041,8 +3132,8 @@ static const PqPhoneCaptureFrame pqPhoneOemMenuFrames[] = {
  { 4, { 0x4A, 0xD1, 0x01, 0x00 } }, // OEM t=20585
  { 3, { 0x4A, 0xCF, 0x00 } }, // OEM t=20754
  { 8, { 0x80, 0x08, 0x4A, 0xD2, 0x02, 0x07, 0x08, 0x00 } }, // OEM t=20794
- { 5, { 0xC0, 0x00, 0x00, 0x00, 0x00 } }, // OEM t=20836
  { 8, { 0x90, 0x30, 0x4A, 0xD4, 0x01, 0x00, 0x00, 0x47 } }, // OEM t=20821
+ { 5, { 0xC0, 0x00, 0x00, 0x00, 0x00 } }, // OEM t=20836
  { 8, { 0xD0, 0x00, 0x04, 0x00, 0x00, 0x80, 0x0D, 0x50 } }, // OEM t=20855
  { 8, { 0xD1, 0x6C, 0x65, 0x61, 0x73, 0x65, 0x20, 0x73 } }, // OEM t=20875
  { 8, { 0xD2, 0x77, 0x69, 0x74, 0x63, 0x68, 0x01, 0x00 } }, // OEM t=20894
@@ -3055,90 +3146,6 @@ static const uint8_t pqPhoneOemMenuCount = sizeof(pqPhoneOemMenuFrames)/sizeof(p
 bool pqPhoneOemMenuEnabled=false, pqPhoneOemMenuActive=false;
 uint8_t pqPhoneOemMenuStep=0;
 uint32_t pqPhoneOemMenuDue=0, pqPhoneOemMenuSent=0, pqPhoneOemMenuErrors=0, pqPhoneOemMenuRuns=0;
-// v28: bounded, event-driven screen retention. No boot FunctionList replacement.
-bool pqPhoneOemHoldEnabled=true;
-bool pqPhoneOemHoldSeenD5=false;
-bool pqPhoneOemHoldSawSelection=false;
-bool pqPhoneOemHoldReplayPending=false;
-bool pqPhoneOemHoldScreenActive=false;
-uint8_t pqPhoneOemHoldStep=16;
-uint8_t pqPhoneOemHoldRefreshCount=0;
-uint32_t pqPhoneOemHoldNextMs=0;
-uint32_t pqPhoneOemHoldLastD3Ms=0;
-uint32_t pqPhoneOemHoldLastScreenMs=0;
-uint32_t pqPhoneOemHoldLastRequestMs=0;
-uint32_t pqPhoneOemHoldD3Count=0;
-uint32_t pqPhoneOemHoldD5Count=0;
-uint32_t pqPhoneOemHoldTx=0;
-uint32_t pqPhoneOemHoldTxErrors=0;
-void observePqPhoneOemMenu(uint16_t id,uint8_t len,const uint8_t *b) {
-  if(id!=0x67C || !b || len<2) return;
-  uint32_t now=millis();
-  if(len>=3 && b[0]==0x0A && b[1]==0xD5 && b[2]==0x01) {
-    ++pqPhoneOemHoldD5Count;
-    pqPhoneOemHoldSeenD5=true;
-    pqPhoneOemHoldLastScreenMs=now;
-    Serial.println(F("[PQ PHONE HOLD] MFA D5 screen ACK"));
-  }
-  if(len>=8 && b[0]==0x2A && b[1]==0xD3 && b[2]==0xFE && b[3]==0x00 && b[4]==0x00 && b[5]==0x00 && b[6]==0x03 && b[7]==0xFF) {
-    ++pqPhoneOemHoldD3Count;
-    pqPhoneOemHoldSawSelection=true;
-    pqPhoneOemHoldLastD3Ms=now;
-    if(pqPhoneOemHoldEnabled && pqPhoneOemHoldSeenD5 && !pqPhoneOemMenuActive &&
-       !pqPhoneOemHoldReplayPending && !pqPhoneOemHoldScreenActive &&
-       pqPhoneOemHoldRefreshCount<4 && (uint32_t)(now-pqPhoneOemHoldLastScreenMs)>450UL) {
-       pqPhoneOemHoldReplayPending=true;
-       pqPhoneOemHoldStep=16; // D4 screen start; preserve C1/config, do not reinitialize
-       pqPhoneOemHoldNextMs=now+35UL;
-       Serial.println(F("[PQ PHONE HOLD] D3 select -> D4 refresh queued"));
-    }
-  }
-  if(len>=8 && b[0]==0x2A && b[1]==0xD3 && b[2]==0xFF && b[3]==0x00 &&
-     b[4]==0x00 && b[5]==0x00 && b[6]==0x00 && b[7]==0xFF) {
-    Serial.println(F("[PQ PHONE SCREEN] D3 FF observed; screen selection changed (meaning unconfirmed)"));
-    // No forced screen re-entry: capture precise transition rather than fighting MFA.
-    pqPhoneOemHoldReplayPending=false;
-  }
-  // Explicit new C2 after a completed OEM session is a sign MFA restarted negotiation.
-  // Observe only; never inject a conflicting second full C1 response.
-  if(len==2 && b[0]==0x1A && b[1]==0xC2 && pqPhoneOemHoldSeenD5 &&
-       (uint32_t)(now-pqPhoneOemHoldLastRequestMs)>1500UL) {
-    pqPhoneOemHoldLastRequestMs=now;
-    Serial.println(F("[PQ PHONE HOLD] MFA C2 renegotiation observed (passive)"));
-  }
-}
-void updatePqPhoneOemHold() {
-  if((!pqPhoneOemHoldEnabled && !pqPhoneOemHoldScreenActive) || !pqPhoneOemHoldReplayPending || pqPhoneOemMenuActive ||
-     !pqReady || !pqTxEnabled || !pqMediaEnabled || !simulateGatewayEnabled) return;
-  const uint32_t now=millis();
-  if((int32_t)(now-pqPhoneOemHoldNextMs)<0) return;
-  if(!pqPhoneOemHoldScreenActive) {
-    // Do not interleave with an existing 66F long transfer or any boot replay.
-    if(pqPhoneTransferActive || pqPhoneSessionEnabled || pqRadioBootActive ||
-       pqMusicActiveGroup>=0 || (pqMusicPendingMask & 0x06) || pqMusicAutoPending ||
-       pqBapReplyCount || pqMediaPending) return;
-    pqPhoneOemHoldScreenActive=true;
-    pqPhoneOemHoldStep=16;
-    Serial.println(F("[PQ PHONE HOLD] D4 screen refresh begin"));
-  }
-  const PqPhoneCaptureFrame &f=pqPhoneOemMenuFrames[pqPhoneOemHoldStep];
-  if(!sendPqFrame(0x66F,f.len,f.bytes)) {
-     ++pqPhoneOemHoldTxErrors;
-     pqPhoneOemHoldNextMs=now+35UL;
-     return;
-  }
-  ++pqPhoneOemHoldTx;
-  ++pqPhoneOemHoldStep;
-  pqPhoneOemHoldNextMs=now+30UL;
-  if(pqPhoneOemHoldStep>=pqPhoneOemMenuCount) {
-    pqPhoneOemHoldScreenActive=false;
-    pqPhoneOemHoldReplayPending=false;
-    ++pqPhoneOemHoldRefreshCount;
-    pqPhoneOemHoldLastScreenMs=now;
-    Serial.printf("[PQ PHONE HOLD] D4 refresh done count=%u tx=%lu errors=%lu\n",
-       (unsigned)pqPhoneOemHoldRefreshCount,(unsigned long)pqPhoneOemHoldTx,(unsigned long)pqPhoneOemHoldTxErrors);
-  }
-}
 void updatePqPhoneOemMenu() {
   if(!pqPhoneOemMenuEnabled || !pqReady || !pqTxEnabled || !pqMediaEnabled ||
      !pqRadioReplayEnabled || !simulateGatewayEnabled || pqPhoneSessionEnabled) {
@@ -3168,11 +3175,219 @@ void updatePqPhoneOemMenu() {
   if(pqPhoneOemMenuStep>=pqPhoneOemMenuCount) {
     ++pqPhoneOemMenuRuns;
     pqPhoneOemMenuActive=false;
-    pqPhoneOemMenuEnabled=false; // one-shot; never saturate the bus
-    pqPhoneScreenProtectionUntilMs=now+6500UL;
-    Serial.println(F("[PQ PHONE SCREEN] 66F boot replay deferred for 6500ms; 66C/67D untouched"));
+    pqPhoneOemMenuEnabled=false; // The initial OEM capture remains one-shot.
+    pqPhoneOemKeepaliveEnabled=true;
+    pqPhoneOemKeepaliveStep=0;
+    pqPhoneOemKeepaliveDue=now+250UL;
+    pqPhoneOemD7Pending=false;
+    pqPhoneOemSegmentPending=false;
+    pqPhoneD3ReplyPending=false;
+    pqPhonePageRequested=pqPhoneUiFixEnabled;
+    pqPhonePageTransferActive=false;
+    pqPhonePageTransferStep=0;
+    pqPhoneCurrentPage=1;
+    pqPhoneLastPageRequestMs=0;
+    Serial.println(F("[PQ PHONE OEM] Persistent OEM provider status activated"));
     Serial.println(F("[PQ PHONE OEM] Replay complete. Inspect MFA phone menu; NAVI remains native."));
   }
+}
+
+// Keep the LSG 0x2B Phone provider alive after the successful OEM replay.
+// Status frames and their order are sourced from the supplied OEM trace.
+struct PqPhoneKeepaliveFrame {
+  uint8_t len;
+  uint8_t bytes[8];
+  uint16_t gapAfterMs;
+};
+static const PqPhoneKeepaliveFrame pqPhoneKeepaliveFrames[] = {
+ {3,{0x3A,0xCF,0x00},900},                      // Normal operation
+ {3,{0x3A,0xC4,0x0A},900},                      // BAP HeartbeatConfig
+ {4,{0x3A,0xD0,0x00,0x03},900},                 // Phone status
+ {4,{0x3A,0xD1,0x01,0x00},900},                 // Phone connection state
+ {8,{0x80,0x08,0x3A,0xD2,0x02,0x07,0x08,0x00},25},
+ {5,{0xC0,0x00,0x00,0x00,0x00},900},            // End of D2 status
+ {8,{0x3A,0xD3,0xFF,0x00,0x00,0x00,0x00,0x00},900},
+ {3,{0x3A,0xD5,0x01},900},
+ {6,{0x3A,0xD6,0x01,0x00,0x00,0x00},900},
+ {3,{0x3A,0xD7,0x01},900},
+ {8,{0x3A,0xC2,0x03,0x00,0x2B,0x00,0x03,0x01},900},
+ {8,{0x80,0x08,0x3A,0xC3,0x78,0x01,0xFF,0x00},25},
+ {5,{0xC0,0x00,0x00,0x00,0x00},900}
+};
+static const uint8_t pqPhoneKeepaliveFrameCount =
+    sizeof(pqPhoneKeepaliveFrames) / sizeof(pqPhoneKeepaliveFrames[0]);
+
+// Phone page 1 transport from the captured OEM 4A D4 structure.
+// The two 13-byte display fields contain a test label, not live call data.
+// The BAP long-frame length, header and continuation sequence are unchanged.
+static const PqPhoneKeepaliveFrame pqPhoneTestPageFrames[] = {
+ {8,{0x90,0x30,0x4A,0xD4,0x01,0x00,0x00,0x47},20},
+ {8,{0xD0,0x00,0x04,0x00,0x00,0x80,0x0D,0x56},20},
+ {8,{0xD1,0x41,0x47,0x62,0x69,0x74,0x20,0x42},20},
+ {8,{0xD2,0x72,0x69,0x64,0x67,0x65,0x01,0x00},20},
+ {8,{0xD3,0x80,0x0D,0x50,0x68,0x6F,0x6E,0x65},20},
+ {8,{0xD4,0x20,0x73,0x74,0x61,0x6E,0x64,0x62},20},
+ {8,{0xD5,0x79,0x02,0x00,0x80,0x00,0x03,0x00},20},
+ {3,{0xD6,0x80,0x00},35}
+};
+static const uint8_t pqPhoneTestPageFrameCount =
+    sizeof(pqPhoneTestPageFrames) / sizeof(pqPhoneTestPageFrames[0]);
+
+void queuePqPhoneOemRequest(uint16_t id, uint8_t len, const uint8_t *data) {
+  if(!pqPhoneOemKeepaliveEnabled || id!=0x67C || len<2 || !data) return;
+  if(len>=3 && data[0]==0x0A && data[1]==0xD7 && data[2]==0x01) {
+    pqPhoneOemD7Pending=true;
+    if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive)
+      pqPhoneOemKeepaliveDue=millis()+10UL;
+    return;
+  }
+  if(!pqPhoneUiFixEnabled) return;
+  if(len>=8 && data[0]==0x2A && data[1]==0xD3) {
+    // OEM 2A D3 SetGet. Status describes the active Phone display page.
+    const uint8_t requested=data[2];
+    const uint8_t page=(requested>=1 && requested<=3) ? requested : 1;
+    pqPhoneCurrentPage=page;
+    pqPhoneLastPageRequestMs=millis();
+    const uint8_t reply[8]={0x4A,0xD3,page,0x00,page,0x07,0x01,0x01};
+    memcpy(pqPhoneD3Reply,reply,sizeof(reply));
+    pqPhoneD3ReplyPending=true;
+    if(page==1 && (!pqPhonePageLastSentMs || millis()-pqPhonePageLastSentMs>=2500UL))
+      pqPhonePageRequested=true;
+    if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive)
+      pqPhoneOemKeepaliveDue=millis()+10UL;
+    if(pqPhoneD3ReplyCount<12)
+      Serial.printf("[PQ PHONE UI RX] D3 request page=%u raw=%02X %02X %02X %02X %02X %02X\n",
+                    (unsigned)page,data[2],data[3],data[4],data[5],data[6],data[7]);
+    return;
+  }
+  if(len>=3 && data[0]==0x0A && data[1]==0xD5) {
+    // An OEM page display request. Page 1 is the only tested D4 payload.
+    ++pqPhonePageRequestCount;
+    if(data[2]==1) {
+      pqPhoneCurrentPage=1;
+      pqPhonePageRequested=true;
+      pqPhoneLastPageRequestMs=millis();
+      if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive)
+        pqPhoneOemKeepaliveDue=millis()+10UL;
+    }
+    if(pqPhonePageRequestCount<=10)
+      Serial.printf("[PQ PHONE UI RX] D5 page=%u requests=%lu\n",
+                   (unsigned)data[2],(unsigned long)pqPhonePageRequestCount);
+  }
+}
+
+void updatePqPhoneOemKeepalive() {
+  if(!pqPhoneOemKeepaliveEnabled) return;
+  if(!pqIgnitionState || !simulateGatewayEnabled || !pqReady || !pqTxEnabled ||
+     !pqMediaEnabled || !pqRadioReplayEnabled) {
+    pqPhoneOemKeepaliveEnabled=false;
+    pqPhoneOemD7Pending=false;
+    pqPhoneOemSegmentPending=false;
+    pqPhonePageTransferActive=false;
+    pqPhonePageRequested=false;
+    pqPhoneD3ReplyPending=false;
+    Serial.println(F("[PQ PHONE KEEPALIVE] stopped; gateway or ignition inactive"));
+    return;
+  }
+  // A two-frame BAP response must finish before other providers can send.
+  if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive &&
+     (pqPhoneOemMenuActive || pqPhoneTransferActive || pqRadioBootActive ||
+      pqMediaPending || pqBapReplyCount || pqMusicActiveGroup>=0 ||
+      pqMusicPendingMask || pqMusicAutoPending)) return;
+
+  const uint32_t now=millis();
+  if((int32_t)(now-pqPhoneOemKeepaliveDue)<0) return;
+
+  if(pqPhoneUiFixEnabled && pqPhonePageTransferActive) {
+    const PqPhoneKeepaliveFrame &f=pqPhoneTestPageFrames[pqPhonePageTransferStep];
+    if(!sendPqFrame(0x66F,f.len,f.bytes)) {
+      ++pqPhoneOemKeepaliveErr;
+      pqPhoneOemKeepaliveDue=now+100UL;
+      return;
+    }
+    ++pqPhonePageTransferStep;
+    if(pqPhonePageTransferStep==pqPhoneTestPageFrameCount) {
+      pqPhonePageTransferActive=false;
+      pqPhonePageTransferStep=0;
+      ++pqPhonePageTransferCount;
+      pqPhonePageLastSentMs=now;
+      Serial.printf("[PQ PHONE UI] D4 display page complete count=%lu\n",
+                    (unsigned long)pqPhonePageTransferCount);
+    }
+    pqPhoneOemKeepaliveDue=now+f.gapAfterMs;
+    return;
+  }
+
+  if(pqPhoneUiFixEnabled && pqPhoneD3ReplyPending && !pqPhoneOemSegmentPending) {
+    if(!sendPqFrame(0x66F,8,pqPhoneD3Reply)) {
+      ++pqPhoneOemKeepaliveErr;
+      pqPhoneOemKeepaliveDue=now+100UL;
+      return;
+    }
+    pqPhoneD3ReplyPending=false;
+    ++pqPhoneD3ReplyCount;
+    pqPhoneOemKeepaliveDue=now+35UL;
+    if(pqPhoneD3ReplyCount<=10 || pqPhoneD3ReplyCount%25==0)
+      Serial.printf("[PQ PHONE UI] D3 active page=%u responses=%lu\n",
+                    (unsigned)pqPhoneCurrentPage,(unsigned long)pqPhoneD3ReplyCount);
+    return;
+  }
+
+  if(pqPhoneUiFixEnabled && pqPhonePageRequested && !pqPhoneOemSegmentPending) {
+    pqPhonePageRequested=false;
+    pqPhonePageTransferActive=true;
+    pqPhonePageTransferStep=0;
+    pqPhoneOemKeepaliveDue=now+1UL;
+    return;
+  }
+
+  // The original radio replies with 4A D7 01 to the MFA's 0A D7 01.
+  if(pqPhoneOemD7Pending && !pqPhoneOemSegmentPending &&
+     (!pqPhoneOemD7LastTx || now-pqPhoneOemD7LastTx>=250UL)) {
+    const uint8_t response[3]={0x4A,0xD7,0x01};
+    if(!sendPqFrame(0x66F,3,response)) { ++pqPhoneOemKeepaliveErr; return; }
+    pqPhoneOemD7Pending=false;
+    pqPhoneOemD7LastTx=now;
+    ++pqPhoneOemD7Tx;
+    pqPhoneOemKeepaliveDue=now+35UL;
+    if(pqPhoneOemD7Tx<=5 || pqPhoneOemD7Tx%25==0)
+      Serial.printf("[PQ PHONE D7] request acknowledged count=%lu\n",
+                    (unsigned long)pqPhoneOemD7Tx);
+    return;
+  }
+
+  const PqPhoneKeepaliveFrame &frame=pqPhoneKeepaliveFrames[pqPhoneOemKeepaliveStep];
+  if(pqPhoneUiFixEnabled && frame.bytes[1]==0xD3) {
+    if(pqPhoneLastPageRequestMs && now-pqPhoneLastPageRequestMs<=8000UL) {
+      const uint8_t active[8]={0x3A,0xD3,pqPhoneCurrentPage,0x00,pqPhoneCurrentPage,0x07,0x01,0x01};
+      if(!sendPqFrame(0x66F,8,active)) {
+        ++pqPhoneOemKeepaliveErr;
+        pqPhoneOemKeepaliveDue=now+100UL;
+        return;
+      }
+      ++pqPhoneOemKeepaliveTx;
+    }
+    // Do not broadcast an "inactive page" while Phone UI is selected.
+    pqPhoneOemKeepaliveStep=(pqPhoneOemKeepaliveStep+1)%pqPhoneKeepaliveFrameCount;
+    pqPhoneOemKeepaliveDue=now+frame.gapAfterMs;
+    return;
+  }
+  if(!sendPqFrame(0x66F,frame.len,frame.bytes)) {
+    ++pqPhoneOemKeepaliveErr;
+    pqPhoneOemKeepaliveDue=now+100UL;
+    return;
+  }
+  ++pqPhoneOemKeepaliveTx;
+  pqPhoneOemSegmentPending = (pqPhoneOemKeepaliveStep==4 || pqPhoneOemKeepaliveStep==11);
+  ++pqPhoneOemKeepaliveStep;
+  if(pqPhoneOemKeepaliveStep>=pqPhoneKeepaliveFrameCount) {
+    pqPhoneOemKeepaliveStep=0;
+    Serial.printf("[PQ PHONE KEEPALIVE] completed cycle tx=%lu errors=%lu d7=%lu\n",
+       (unsigned long)pqPhoneOemKeepaliveTx,
+       (unsigned long)pqPhoneOemKeepaliveErr,
+       (unsigned long)pqPhoneOemD7Tx);
+  }
+  pqPhoneOemKeepaliveDue=now+(uint32_t)frame.gapAfterMs;
 }
 
 // Passat 0x66F observations: config, FunctionList, heartbeat and D7 ack.
@@ -3236,25 +3451,94 @@ void updatePqPhoneSession() {
 }
 
 
+// TWAI bus-off state and queue health; recovery is non-blocking.
+uint32_t mqbRxBudgetFullCount = 0;
+static uint32_t mqbCanHealthLastMs = 0;
+static uint32_t mqbCanLastRecoveryTryMs = 0;
+static uint32_t mqbCanBusOffEvents = 0;
+static uint32_t mqbCanRecoveryStarts = 0;
+static bool mqbCanRecoveryInProgress = false;
+static uint32_t mqbCanLastState = 0xFFFFFFFFUL;
+
+void updateMqbCanHealth() {
+    if (!canReady) return;
+    const uint32_t now=millis();
+    if (now-mqbCanHealthLastMs < 500UL) return;
+    mqbCanHealthLastMs=now;
+    twai_status_info_t st = {};
+    if(twai_get_status_info(&st) != ESP_OK) return;
+    if((uint32_t)st.state != mqbCanLastState) {
+        mqbCanLastState=(uint32_t)st.state;
+        Serial.printf("[MQB CAN STATE] state=%u txQ=%lu rxQ=%lu txErr=%lu rxErr=%lu\n",
+                     (unsigned)st.state,(unsigned long)st.msgs_to_tx,
+                     (unsigned long)st.msgs_to_rx,(unsigned long)st.tx_error_counter,
+                     (unsigned long)st.rx_error_counter);
+        if(st.state == TWAI_STATE_BUS_OFF) ++mqbCanBusOffEvents;
+    }
+    if(st.state == TWAI_STATE_BUS_OFF &&
+       (!mqbCanLastRecoveryTryMs || now-mqbCanLastRecoveryTryMs>=2500UL)) {
+        mqbCanLastRecoveryTryMs=now;
+        const esp_err_t rc=twai_initiate_recovery();
+        if(rc == ESP_OK) {
+            mqbCanRecoveryInProgress=true;
+            Serial.println(F("[MQB CAN RECOVERY] bus-off recovery initiated"));
+        } else Serial.printf("[MQB CAN RECOVERY] initiate failed rc=%d\n",(int)rc);
+    }
+    if(st.state == TWAI_STATE_STOPPED && mqbCanRecoveryInProgress) {
+        const esp_err_t rc=twai_start();
+        if(rc == ESP_OK) {
+            mqbCanRecoveryInProgress=false;
+            ++mqbCanRecoveryStarts;
+            Serial.printf("[MQB CAN RECOVERY] controller restarted count=%lu\n",
+                          (unsigned long)mqbCanRecoveryStarts);
+        } else Serial.printf("[MQB CAN RECOVERY] restart failed rc=%d\n",(int)rc);
+    }
+}
+
+void printMqbCanHealth() {
+    twai_status_info_t st={};
+    const esp_err_t rc=twai_get_status_info(&st);
+    Serial.printf("[BRIDGE HEALTH] uptime=%lu heap=%lu minHeap=%lu reset=%d pqRX=%lu pqTX=%lu pqTXerr=%lu mqRX=%lu mqTX=%lu mqTXerr=%lu rxBudgetFull=%lu\n",
+       (unsigned long)millis(), (unsigned long)ESP.getFreeHeap(),
+       (unsigned long)ESP.getMinFreeHeap(), (int)esp_reset_reason(),
+       (unsigned long)pqRxCount,(unsigned long)pqTxCount,(unsigned long)pqTxErrors,
+       (unsigned long)canRxCount,(unsigned long)canTxCount,(unsigned long)canTxErrorCount,
+       (unsigned long)mqbRxBudgetFullCount);
+    if(rc==ESP_OK) {
+        Serial.printf("[TWAI HEALTH] state=%u txQ=%lu rxQ=%lu txErr=%lu rxErr=%lu txFailed=%lu rxMissed=%lu rxOverrun=%lu busErr=%lu busOff=%lu recovered=%lu\n",
+            (unsigned)st.state,(unsigned long)st.msgs_to_tx,(unsigned long)st.msgs_to_rx,
+            (unsigned long)st.tx_error_counter,(unsigned long)st.rx_error_counter,
+            (unsigned long)st.tx_failed_count,(unsigned long)st.rx_missed_count,
+            (unsigned long)st.rx_overrun_count,(unsigned long)st.bus_error_count,
+            (unsigned long)mqbCanBusOffEvents,(unsigned long)mqbCanRecoveryStarts);
+    }
+    Serial.printf("[IGNITION HEALTH] known=%u on=%u 531raw=%02X last531age=%lu gateway=%u shutdownPending=%u phoneAuto=%u phoneKeepalive=%u\n",
+            (unsigned)pqIgnitionKnown,(unsigned)pqIgnitionState,(unsigned)pqLast531Raw,
+            (unsigned long)(pqLast531 ? millis()-pqLast531 : 0),
+            (unsigned)simulateGatewayEnabled,(unsigned)mibShutdownPending,
+            (unsigned)pqPhoneOemAutoEnabled,(unsigned)pqPhoneOemKeepaliveEnabled);
+}
+
 void loop()
 {
     pollPqCan();
+    updateMqbCanHealth();
     updatePqRadioReplay();
     updatePqTextTest();
     updatePqAudioTitleCandidate();
-    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqAudioLive();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemSegmentPending && !pqPhonePageTransferActive) updatePqAudioLive();
     updatePqAudioRecovery();
     updatePqNaviRecovery();
     updatePqNaviProperties();
     updatePqNaviLive();
-    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqMediaTx();
-    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqBapReplies();
-    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqMusicFunctionReplay();
-    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemHoldScreenActive) updatePqOemStateReplay();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemSegmentPending && !pqPhonePageTransferActive) updatePqMediaTx();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemSegmentPending && !pqPhonePageTransferActive) updatePqBapReplies();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemSegmentPending && !pqPhonePageTransferActive) updatePqMusicFunctionReplay();
+    if(!pqPhoneTransferActive && !pqPhoneOemMenuActive && !pqPhoneOemSegmentPending && !pqPhonePageTransferActive) updatePqOemStateReplay();
     if(!pqPhoneOemMenuActive) updatePqPhoneProbe();
     updatePqPhoneSession();
     updatePqPhoneOemMenu();
-    updatePqPhoneOemHold();
+    updatePqPhoneOemKeepalive();
     updateAutoDiagnostics();
     updateMibShutdown();
     updateClock();
@@ -3363,7 +3647,7 @@ void sendMessages()
 // CAN TRANSMISSION
 // ============================================================
 
-bool mqbKombi02TraceEnabled = true;
+bool mqbKombi02TraceEnabled = false; // Enable via mqbtemp on for detailed traces.
 uint32_t mqbKombi02TraceLastMs=0;
 bool sendCanMessage(CanMessage &message)
 {
@@ -3407,8 +3691,10 @@ bool sendRawCan(unsigned long id, bool extended, byte dlc, const byte *data)
     {
         canTxErrorCount++;
 
-        Serial.print(F("CAN TX ERROR: 0x"));
-        Serial.println(id, HEX);
+        if (canTxErrorCount <= 5 || canTxErrorCount % 100 == 0) {
+            Serial.printf("[MQB CAN TX ERROR] id=%08lX err=%d cumulative=%lu\n",
+                          id, (int)result, (unsigned long)canTxErrorCount);
+        }
         return false;
     }
 
@@ -4128,6 +4414,7 @@ void setIgnitionOff()
 // CAN RECEIVE MONITOR
 // ============================================================
 
+// Bounded receive processing: CAN bursts must never starve ignition handling.
 void monitorCan()
 {
     if (!canReady)
@@ -4136,9 +4423,11 @@ void monitorCan()
     }
 
     twai_message_t rx = {};
-
-    while (twai_receive(&rx, 0) == ESP_OK)
+    uint8_t processed = 0;
+    static constexpr uint8_t MQB_RX_BUDGET_PER_LOOP = 48;
+    while (processed < MQB_RX_BUDGET_PER_LOOP && twai_receive(&rx, 0) == ESP_OK)
     {
+        ++processed;
         canRxCount++;
 
         bool extended = rx.extd != 0;
@@ -4166,6 +4455,7 @@ void monitorCan()
             printCanFrame("RX", id, extended, len, buffer);
         }
     }
+    if (processed == MQB_RX_BUDGET_PER_LOOP) ++mqbRxBudgetFullCount;
 }
 
 void decodeInfotainmentFeedback(
@@ -6072,20 +6362,39 @@ void processCommand(String command)
         for(uint8_t i=0;i<64;i++) if(pqPhoneTraceFunctionCount[i]) Serial.printf(" %02X=%lu",i,(unsigned long)pqPhoneTraceFunctionCount[i]);
         Serial.println();return;
     }
+    if(command == "pqphone uifix on" || command == "pqphone uifix off") {
+        pqPhoneUiFixEnabled=(command=="pqphone uifix on");
+        pqPhonePageRequested=false;
+        pqPhonePageTransferActive=false;
+        pqPhoneD3ReplyPending=false;
+        Serial.printf("[PQ PHONE UI] experiment %s\n",pqPhoneUiFixEnabled?"ON":"OFF");
+        return;
+    }
+    if(command == "pqphone page refresh") {
+        if(pqPhoneOemKeepaliveEnabled && pqPhoneUiFixEnabled) {
+            pqPhonePageRequested=true;
+            Serial.println(F("[PQ PHONE UI] page 1 display refresh queued"));
+        } else Serial.println(F("[PQ PHONE UI] activate pqphone oem on and pqphone uifix on first"));
+        return;
+    }
+    if(command == "pqphone uifix status") {
+        Serial.printf("[PQ PHONE UI] enabled=%d page=%u lastReqMs=%lu d3Tx=%lu d4Tx=%lu d5Rx=%lu\n",
+            (int)pqPhoneUiFixEnabled,(unsigned)pqPhoneCurrentPage,
+            (unsigned long)pqPhoneLastPageRequestMs,(unsigned long)pqPhoneD3ReplyCount,
+            (unsigned long)pqPhonePageTransferCount,(unsigned long)pqPhonePageRequestCount);
+        return;
+    }
     if(command == "pqphone oem on") {
+        pqPhoneOemAutoEnabled=true;
         pqPhoneSessionEnabled=false;
         pqMusicFunctionReplayEnabled=true;
         pqMusicAutoReplayEnabled=true;
         pqPhoneProbeEnabled=false;
-        pqPhoneScreenProtectionUntilMs=0;
-        pqPhoneOemHoldSeenD5=false;
-        pqPhoneOemHoldSawSelection=false;
-        pqPhoneOemHoldReplayPending=false;
-        pqPhoneOemHoldScreenActive=false;
-        pqPhoneOemHoldRefreshCount=0;
-        pqPhoneOemHoldD3Count=0;
-        pqPhoneOemHoldD5Count=0;
-        pqPhoneOemHoldLastScreenMs=millis();
+        pqPhoneOemKeepaliveEnabled=false;
+        pqPhoneOemD7Pending=false;
+        pqPhoneD3ReplyPending=false;
+        pqPhonePageRequested=false;
+        pqPhonePageTransferActive=false;
         pqPhoneOemMenuEnabled=true;
         pqPhoneOemMenuActive=false;
         pqPhoneOemMenuStep=0;
@@ -6094,33 +6403,25 @@ void processCommand(String command)
         return;
     }
     if(command == "pqphone oem off") {
+        pqPhoneOemAutoEnabled=false;
         pqPhoneOemMenuEnabled=false;pqPhoneOemMenuActive=false;
-        pqPhoneOemHoldReplayPending=false;pqPhoneOemHoldScreenActive=false;
+        pqPhoneOemKeepaliveEnabled=false; pqPhoneOemD7Pending=false; pqPhoneOemSegmentPending=false;
         Serial.println(F("[PQ PHONE OEM] OFF"));return;
     }
-    if(command == "pqphone hold on") {
-        pqPhoneOemHoldEnabled=true;
-        Serial.println(F("[PQ PHONE HOLD] ON; bounded D3-triggered D4 refresh"));return;
-    }
-    if(command == "pqphone hold off") {
-        pqPhoneOemHoldEnabled=false;
-        pqPhoneOemHoldReplayPending=false;
-        // In-flight D4 MUST finish to avoid truncated transport. Disable after completion.
-        Serial.println(F("[PQ PHONE HOLD] OFF; no future D4 refresh"));return;
-    }
-    if(command == "pqphone hold status") {
-        Serial.printf("[PQ PHONE HOLD] enabled=%d ackD5=%d selectD3=%d d3=%lu d5=%lu refresh=%u/12 active=%d queued=%d tx=%lu errors=%lu\n",
-          (int)pqPhoneOemHoldEnabled,(int)pqPhoneOemHoldSeenD5,(int)pqPhoneOemHoldSawSelection,
-          (unsigned long)pqPhoneOemHoldD3Count,(unsigned long)pqPhoneOemHoldD5Count,
-          (unsigned)pqPhoneOemHoldRefreshCount,(int)pqPhoneOemHoldScreenActive,
-          (int)pqPhoneOemHoldReplayPending,(unsigned long)pqPhoneOemHoldTx,
-          (unsigned long)pqPhoneOemHoldTxErrors);return;
+    if(command == "canhealth" || command == "bridgehealth") {
+        printMqbCanHealth();
+        return;
     }
     if(command == "pqphone oem status") {
         Serial.printf("[PQ PHONE OEM] enabled=%d active=%d frame=%u/%u tx=%lu errors=%lu runs=%lu\n",
          (int)pqPhoneOemMenuEnabled,(int)pqPhoneOemMenuActive,(unsigned)pqPhoneOemMenuStep,
          (unsigned)pqPhoneOemMenuCount,(unsigned long)pqPhoneOemMenuSent,
-         (unsigned long)pqPhoneOemMenuErrors,(unsigned long)pqPhoneOemMenuRuns);return;
+         (unsigned long)pqPhoneOemMenuErrors,(unsigned long)pqPhoneOemMenuRuns);
+         Serial.printf("[PQ PHONE KEEPALIVE] enabled=%u step=%u/%u sent=%lu errors=%lu d7Tx=%lu pending=%u\n",
+             (unsigned)pqPhoneOemKeepaliveEnabled,(unsigned)pqPhoneOemKeepaliveStep,
+             (unsigned)pqPhoneKeepaliveFrameCount,(unsigned long)pqPhoneOemKeepaliveTx,
+             (unsigned long)pqPhoneOemKeepaliveErr,(unsigned long)pqPhoneOemD7Tx,
+             (unsigned)pqPhoneOemD7Pending);return;
     }
     if(command == "pqphone session on") {
         Serial.println(F("[PQ PHONE SESSION] BLOCKED v27: replaces critical 66F FunctionList and removes Navi. Use pqphone oem on instead."));
@@ -7477,7 +7778,7 @@ void printHelp()
     Serial.println(F("pqbapreply on/off/status | pqbap on/off/status (BAP reply experiment)"));
     Serial.println(F("pqbap on/off/status | pqtemp on/off/status"));
     Serial.println(F("autodiag on/off/status (compact diagnostics default ON)"));
-    Serial.println(F("canstats"));
+    Serial.println(F("canstats | canhealth | bridgehealth"));
     Serial.println(F("state | messages | mark | help"));
     Serial.println();
 }
