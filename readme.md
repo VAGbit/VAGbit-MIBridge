@@ -4,11 +4,13 @@
 
 MIBridge is an **experimental ESP32-S3 dual-CAN gateway, infotainment emulator and reverse-engineering project** in the **VAGbit** product line. Its current purpose is to integrate an MQB-based **Volkswagen MIB2 / address 5F** into a **PQ25 vehicle such as a Volkswagen Polo 6R**, translating vehicle signals and recreating the services the original PQ radio and MQB gateway would normally provide.
 
-> **Current reference build:** `VAGbit MIBridge v0.5.7 — PQ BAP Response Test` (27 October 2026). This README documents measured signals, code paths and lab results; it does **not** claim production-ready compatibility. Some functionality described below comes from related VAGbit research code or original-vehicle CAN traces rather than from this specific `.ino`.
+> **Current development build:** `mibridge-t2can-0.5.9.65` (5 December 2026). **Release comparison baseline:** `v0.5.9.38`. This README combines historical CAN research with reported development and vehicle-test results. The latest firmware source has not been independently diffed or compiled for this documentation update. Historical pin assignments, payloads, commands and timings are retained as reference material, not guaranteed current-build specifications. This is not a production-ready release.
 
 ## Contents
 
 - [At a glance](#at-a-glance)
+- [Release highlights: v0.5.9.38 to v0.5.9.65](#release-highlights-v05938-to-v05965)
+- [PQ Phone integration and Recent Calls](#pq-phone-integration-and-recent-calls)
 - [Architecture and hardware](#architecture-and-hardware)
 - [Current feature matrix](#current-feature-matrix)
 - [PQ25 CAN research and mappings](#pq25-can-research-and-mappings)
@@ -36,11 +38,63 @@ MIBridge is an **experimental ESP32-S3 dual-CAN gateway, infotainment emulator a
 | **Experimental** | Plausible mapping or emulator response; not validated end-to-end. |
 | **Planned** | Proposed feature, not currently implemented in the referenced firmware. |
 
-### Confirmed project milestone
+### Current project milestone
+
+The PQ Phone menu is available on the Polo 6R MFA with an MQB MIB2 head unit. Live connected-phone information, Bluetooth icon display, call notifications and active call duration have been developed. Ending a call using the steering-wheel OK button was reported working. MQB recent-call retrieval was successfully demonstrated during development on 4 December 2026.
+
+**v0.5.9.65 is relatively stable, but not fully validated:** the MFA can temporarily return to standard trip data during Phone menu navigation or while the Phone screen is idle. The Recent Calls screen can be reached, but reliable scrolling remains unresolved.
+
+### Historical project milestone
 
 **The Polo 6R MFA Radio/Media menu reappeared with v0.5.6.1 standalone PQ transmission enabled.** However, it remained stuck showing **“Volkswagen Navigatie”**, the apparent radio-startup placeholder, instead of live media title/source. v0.5.7 adds three captured BAP-config responses to investigate that missing session state; its effect on the MFA has **not yet been reported**.
 
 **MQB-side MIB2 outside-temperature display remains unresolved**, even though the PQ temperature is decoded and forwarded into the `Kombi_02` frame builder.
+
+## Release highlights: v0.5.9.38 to v0.5.9.65
+
+| Area | Development progress since the baseline | Validation |
+|---|---|---|
+| PQ Phone provider | OEM-compatible menu initialization and session handling | Menu visible in vehicle tests; intermittent loss of focus remains |
+| Live MQB Phone data | Connected device name and Bluetooth state forwarded to the PQ MFA | Reported working |
+| Phone icons | Bluetooth glyph and battery-level research/integration | Bluetooth icon observed; battery and signal-level rendering not fully verified |
+| Call display | Incoming/active call screens and active call duration | Reported working during development |
+| Call control | Steering-wheel OK handling and MQB call-control integration | Hangup confirmed; answering requires separate confirmation |
+| Recent Calls | MQB call-history retrieval and dedicated PQ MFA list view | Retrieval demonstrated; screen accessible |
+| List navigation | UP/DOWN transitions and selection/dial handling under development | Scrolling and end-to-end dial selection not validated |
+| Session stability | Iterative provider, frame and focus handling changes | Temporary fallback to standard MFA data remains |
+
+This is a development-history comparison, not a byte-for-byte Git diff. Exact introduction revisions and current implementation details require source verification.
+
+## PQ Phone integration and Recent Calls
+
+MIBridge acts as a PQ-side Phone provider for the instrument cluster while consuming Phone data from the actual MQB MIB2. The goal is OEM-style interaction without the original PQ telephone module or radio acting as a competing provider.
+
+```text
+MQB MIB2 Phone service <--> MIBridge <--> PQ instrument cluster / MFA
+                                  ^
+                                  |
+                           MFSW user input
+```
+
+### Phone screen
+
+- Display the connected Bluetooth device name rather than a fixed bridge label.
+- Show Bluetooth connection information; the cluster Bluetooth glyph used in development is Unicode `U+F7FE` (UTF-8 `EF 9F BE`).
+- Support incoming and active call information, caller/contact data and elapsed call duration.
+- Handle steering-wheel OK for call control; hangup has been demonstrated. Answering remains to be verified independently.
+- Battery level and network signal display are development targets; do not assume every icon or level is validated on every cluster.
+
+### Recent Calls screen
+
+The intended interface uses DOWN from the main Phone screen to enter a larger call-history view without the main screen's status icons. UP/DOWN should navigate call records and OK should dial the selected number. Returning to the main Phone screen must preserve the provider session.
+
+MQB recent-call retrieval has been demonstrated. The development approach uses BAP array requests and segmented response decoding. The exact supported function IDs, array layout, record limits, refresh intervals and dial payloads must be verified against the current firmware and source captures before publishing them as protocol specifications.
+
+### Current stability investigation
+
+The latest reported v0.5.9.65 behavior includes intermittent fallback to normal MFA trip data, both during menu transitions and while remaining on the Phone screen. The Phone menu subsequently becomes available again. This suggests a possible provider availability, timeout, message acceptance or focus/state synchronization issue; it does not establish a root cause.
+
+Next experiment: capture complete bidirectional PQ Phone traffic during a stable idle period, the fallback event and recovery. Compare heartbeat/status cadence, configuration and function-list requests, frame acknowledgments, focus transitions and segmented transport against the original OEM provider. Correlate with CAN TX errors and queue latency. The [BAP_RE repository](https://github.com/MIGINC/BAP_RE) is a useful research reference, but platform and function-version compatibility must be established before applying its definitions.
 
 ## Architecture and hardware
 
@@ -77,7 +131,7 @@ MIBridge is an **experimental ESP32-S3 dual-CAN gateway, infotainment emulator a
 | PQ MCP2515 / CAN-A | RESET | **9** | Code configuration |
 | PQ MCP2515 | Oscillator | **16 MHz** | Code assumption |
 
-**Do not copy GPIO values from older ESP32/T-2CAN revisions.** Older VAGbit logger builds used GPIO17/18; the current MIBridge v0.5.7 targets GPIO7/6 for internal TWAI. CAN controller logic and physical-layer compatibility are separate: an SN65HVD230/MCP2551 high-speed transceiver must **not** be wired directly to a VW 100 kbit/s fault-tolerant PQ infotainment bus. Use a suitable TJA1054/TJA1055 interface or a properly verified LSFT-to-HS adapter. An external CANbridge-1054B was investigated as an adapter; its successful use is not documented here as validated.
+**Do not copy GPIO values from older ESP32/T-2CAN revisions.** Older VAGbit logger builds used GPIO17/18; the historical MIBridge v0.5.7 reference targets GPIO7/6 for internal TWAI. CAN controller logic and physical-layer compatibility are separate: an SN65HVD230/MCP2551 high-speed transceiver must **not** be wired directly to a VW 100 kbit/s fault-tolerant PQ infotainment bus. Use a suitable TJA1054/TJA1055 interface or a properly verified LSFT-to-HS adapter. An external CANbridge-1054B was investigated as an adapter; its successful use is not documented here as validated.
 
 ### CAN buses
 
@@ -88,6 +142,8 @@ MIBridge is an **experimental ESP32-S3 dual-CAN gateway, infotainment emulator a
 | MQB infotainment | **500 kbit/s** in reference bench | CAN-B / TWAI | MIB2 wake/sleep, vehicle state, BAP decoding and generated gateway/cluster frames |
 
 ## Current feature matrix
+
+Historical non-Phone results below are retained from v0.5.7 research; they have not been revalidated on v0.5.9.65. Phone rows reflect the latest reported development tests.
 
 | Capability | Status | Evidence / limitation |
 |---|---|---|
@@ -100,7 +156,14 @@ MIBridge is an **experimental ESP32-S3 dual-CAN gateway, infotainment emulator a
 | PQ temperature `0x527` decoded | **Decoded and implemented** | Raw index 5 maps to degrees C; received ~16.5–17.0 C in October bench log |
 | MIB2 outside temperature visible | **Not working** | Generated `Kombi_02` `0x6B7` not yet accepted/displayed by MIB2 |
 | MQB radio/media decoding | **Decoded; tested through Serial** | Station, frequency, preset, media text/context |
-| MQB phone decoding | **Decoded; tested through Serial** | Call state, caller/contact/phone strings, call transition |
+| MQB phone decoding | **Decoded; vehicle-tested in part** | Live phone name, call state and call information |
+| PQ MFA Phone menu | **Vehicle-tested, partial** | Available; intermittent fallback to trip data |
+| Bluetooth icon | **Vehicle-tested** | OEM-style glyph observed |
+| Battery / network indicators | **Experimental / partial** | Full level mapping and display acceptance require verification |
+| Active call duration | **Reported working** | Call timer displayed in development tests |
+| MFSW call control | **Partial** | OK-to-hangup demonstrated; answering not independently confirmed |
+| MQB recent-call retrieval | **Reported working** | Call-history data recovered during development |
+| PQ MFA Recent Calls list | **Partial** | Screen accessible; reliable scrolling and dialing unresolved |
 | MQB navigation decoding | **Decoded; tested through Serial** | Road/street and route state; fields still under study |
 | PQ MFA Radio/Media menu availability | **Bench-tested, partial** | Menu restored by standalone PQ TX / boot replay in v0.5.6.1 |
 | Live media text on PQ MFA | **Not working yet** | MFA still shows “Volkswagen Navigatie” |
@@ -112,7 +175,7 @@ MIBridge is an **experimental ESP32-S3 dual-CAN gateway, infotainment emulator a
 | Park distance control (PDC) | **Research / planned** | Target 5QA 919 283 C; no complete working OPS integration demonstrated |
 | Diagnostic / VCDS identity spoof | **Experimental** | Diagnostics response gating and identity testing; not certified |
 | USB serial dependency | **No for core loop** | CAN continues without attached monitor; serial controls/logs optional |
-| Wi-Fi, Web UI, OTA | **Disabled in current Developer COM build** | Old code/comments may still mention networking; follow the active `setup()` implementation |
+| Wi-Fi, Web UI, OTA | **Disabled in historical Developer COM build** | Old code/comments may still mention networking; follow the active `setup()` implementation |
 
 ## PQ25 CAN research and mappings
 
@@ -154,7 +217,7 @@ Observed `0x470` changes include byte 2 (`0x5E` to `0x00`) around illumination c
 | `0x03` | Previous track | `MFSW_PREVIOUS` |
 | `0x2A` | Voice | `MFSW_VOICE` |
 
-An active press is accepted only if byte 2 is `0x01`; repeated identical pressed frames are suppressed. Logs confirmed volume-up forwarding and corresponding MIB2 volume changes. Other keys such as MFA menu navigation have not been established by this mapping.
+An active press is accepted only if byte 2 is `0x01`; repeated identical pressed frames are suppressed. Logs confirmed volume-up forwarding and corresponding MIB2 volume changes. This historical mapping does not include the newer Phone/MFA navigation handling; exact newer key codes require current-source verification.
 
 ## MQB CAN emulation and signals
 
@@ -323,6 +386,23 @@ The intended display domains include since start, since refuel, long-term, avera
 
 ## Serial commands and logging
 
+### Phone development commands
+
+The following commands were used during the Phone development sequence. Availability, defaults and syntax in v0.5.9.65 should be checked with `help`.
+
+| Command | Purpose |
+|---|---|
+| `pqphone ui legacy` | Select legacy PQ Phone UI behavior |
+| `pqphone oem on` | Enable OEM Phone provider behavior |
+| `pqphone icons on` | Enable Phone icon handling |
+| `mqblive on` | Enable live MQB data integration |
+| `pqphone calls demo incoming` | Simulate incoming call display |
+| `pqphone calls demo active` | Simulate active call display |
+| `pqphone calls demo end` | Simulate call end |
+| `pqphone calls demo off` | Disable call demo mode |
+
+### Historical general commands
+
 **921600 baud** on the development USB serial port. Commands are for testing/diagnostics; the core CAN loop does **not** wait for Serial Monitor to open.
 
 | Command | Purpose |
@@ -371,9 +451,12 @@ The last line is an **expected example of the new v0.5.7 trace**, not a confirme
 | v0.5.5 | Live PQ `0x527` temperature input and four-ID BAP diagnostics |
 | v0.5.6 | Standalone automatic PQ CAN normal-mode TX, radio replay and non-blocking fragment scheduler |
 | v0.5.6.1 | Fixed declaration-order compilation error for queued media state; **MFA media menu reappeared** in user test |
-| **v0.5.7** | Added dynamic replies to `1A C2`, `1C 42`, `1C 82`, with rate limiting, TX queue and trace; **test outcome pending** |
+| v0.5.7 | Added dynamic replies to `1A C2`, `1C 42`, `1C 82`, with rate limiting, TX queue and trace; historical test outcome pending |
+| v0.5.9.38 | Baseline for the current Phone integration release comparison |
+| v0.5.9.39–0.5.9.64 | Iterative Phone provider recovery, live device data, icons, call display/control and Recent Calls development |
+| **v0.5.9.65** | Current development reference; Phone and Recent Calls screens accessible, with remaining MFA session/navigation instability |
 
-### Runtime properties
+### Runtime properties (historical v0.5.7 reference)
 
 - On reference hardware, MCP2515 CAN-A starts in **normal TX mode**, and PQ media and radio replay features are **enabled by default**.
 - MQB CAN-B uses ESP32-S3 internal TWAI and starts independently of an attached USB terminal.
@@ -381,13 +464,16 @@ The last line is an **expected example of the new v0.5.7 trace**, not a confirme
 - PQ boot replay and media transport are **non-blocking scheduled operations** rather than long chains of `delay()` calls.
 - BAP config replies are queued and delayed until the radio boot replay or media segmentation is not active.
 - Debug printing still occurs in a few event paths; unconditional serial prints should be minimized in later real-time hardening. Serial attachment is **not** a functional prerequisite.
-- The current Developer COM build explicitly reports **Wi-Fi/WebUI/OTA disabled**. Legacy source comments may say otherwise; running initialization code is authoritative.
+- The historical Developer COM build explicitly reports **Wi-Fi/WebUI/OTA disabled**. Legacy source comments may say otherwise; running initialization code is authoritative.
 
 ## Known problems and next experiments
 
 | Priority | Symptom | Evidence | Next concrete check |
 |---|---|---|---|
-| **High** | MFA says “Volkswagen Navigatie” instead of track | Menu visible with v0.5.6.1; original OEM radio BAP request/reply captures available | Test v0.5.7 `pqbapreply on` vs `off`, record `0x67C` and response TX timings |
+| **High** | Phone menu disappears temporarily / MFA returns to trip data | Reported on v0.5.9.65 during navigation and idle | Correlate full PQ Phone RX/TX with provider availability, heartbeat, ACK, focus and scheduler timing |
+| **High** | Recent Calls scrolling not reliable | List screen reachable but records cannot be reliably scrolled | Compare OEM list navigation and frame/focus behavior; validate selection and dialing separately |
+| Medium | Button backlighting may remain on after ignition OFF | Reported during recent development | Verify shutdown illumination state and timing |
+| **High (historical)** | MFA says “Volkswagen Navigatie” instead of track | Menu visible with v0.5.6.1; original OEM radio BAP request/reply captures available | Test v0.5.7 `pqbapreply on` vs `off`, record `0x67C` and response TX timings |
 | **High** | No outside temperature on MIB2 | PQ `0x527` decoded; `0x6B7` builder present | Capture MQB `0x6B7` on wire via a second interface, compare all 8 bytes, verify 5F coding |
 | **High** | Some MQB CAN TX failures on ignition ON | Serial trace shows intermittent failed frames at gateway startup | Record controller state, TX error counter, retry patterns, bus termination and scheduler load |
 | Medium | Radio/phone/navi BAP incomplete | Multiple function lists / BAP service channels observed | Stateful request/response scheduler, reassemble message families and map service capabilities |
@@ -399,6 +485,8 @@ The last line is an **expected example of the new v0.5.7 trace**, not a confirme
 ## Logs and reproducible research
 
 Important study material (file names as captured; these are not automatically distributed with this README):
+
+Recent Phone development traces include `20261204-204604` (successful recent-call retrieval milestone), `20261204-205811` (MFA scrolling issue), and `20261205-082331` / `20261205-083428` (menu fallback and stability investigation). These references identify prior development sessions; raw traces were not independently reanalyzed for this README update.
 
 | File / set | Purpose |
 |---|---|
@@ -416,7 +504,7 @@ For every new contribution include: vehicle, model year, platform (PQ25/PQ35/MQB
 
 ### Build
 
-Use Arduino IDE or PlatformIO with the appropriate **ESP32-S3** board configuration, ESP32 Arduino Core, TWAI support and the required MCP2515/CAN libraries for your current sketch. This document reflects the source tree but **does not assert a successful local toolchain compile or hardware qualification of v0.5.7**. Follow the GPIO map above and verify actual board revision, MCP2515 clock, CAN-A physical transceiver and MQB bus termination.
+Use Arduino IDE or PlatformIO with the appropriate **ESP32-S3** board configuration, ESP32 Arduino Core, TWAI support and the required MCP2515/CAN libraries for your current sketch. This documentation update **does not assert a successful local toolchain compile or hardware qualification of v0.5.9.65**. Verify the current sketch against the historical GPIO map above, actual board revision, MCP2515 clock, CAN-A physical transceiver and MQB bus termination.
 
 ### Safety
 
@@ -424,13 +512,15 @@ This is an **experimental CAN transmitter**. It is set to transmit PQ BAP messag
 
 ## Roadmap, contributing and license
 
-1. Capture TX and RX simultaneously and validate v0.5.7 BAP config answers against the real MFA display.
-2. Implement accurate BAP initialization state, function lists, requests and segmented media status for the PQ cluster.
-3. Make live outside temperature appear on MIB2, validated by a full 8-byte reference comparison.
-4. Complete BC_MFA / Wagenstatus signal maps (trip, since start/refuel/long term, fuel/range/status).
-5. Improve climate and PDC integrations with real OEM traces.
-6. Harden diagnostics and CAN scheduling; support multiple PQ25/PQ35 vehicle variants and configurable translation maps.
-7. Evolve VAGbit configuration tooling and controlled firmware update processes.
+1. Stabilize the PQ Phone provider session and eliminate unexpected MFA fallback during idle and navigation.
+2. Complete Recent Calls scrolling, selection and dialing; validate answer/hangup and icon state transitions.
+3. Capture TX and RX simultaneously and validate historical BAP config answers against the real MFA display.
+4. Implement accurate BAP initialization state, function lists, requests and segmented media status for the PQ cluster.
+5. Make live outside temperature appear on MIB2, validated by a full 8-byte reference comparison.
+6. Complete BC_MFA / Wagenstatus signal maps (trip, since start/refuel/long term, fuel/range/status).
+7. Improve climate and PDC integrations with real OEM traces.
+8. Harden diagnostics and CAN scheduling; support multiple PQ25/PQ35 vehicle variants and configurable translation maps.
+9. Evolve VAGbit configuration tooling and controlled firmware update processes.
 
 MIBridge is developed independently as part of **VAGbit**. It is **not affiliated with Volkswagen AG, Audi AG, SEAT/CUPRA or Škoda Auto**. All respective trademarks belong to their owners. **No license is granted by default** unless the repository contains an explicit license file. Use of the experimental firmware remains at the operator's risk.
 
