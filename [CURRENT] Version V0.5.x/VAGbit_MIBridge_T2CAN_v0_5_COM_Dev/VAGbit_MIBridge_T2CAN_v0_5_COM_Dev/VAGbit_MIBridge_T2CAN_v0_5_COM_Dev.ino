@@ -9,7 +9,7 @@
 #include <Update.h>
 #include <ArduinoOTA.h>
 
-#define VAGBIT_FIRMWARE_VERSION "1.1.14-mibridge-t2can-0.5.9.36"
+#define VAGBIT_FIRMWARE_VERSION "1.1.14-mibridge-t2can-0.5.9.65"
 #define VAGBIT_UPDATE_CHANNEL "development"
 // This must remain 0 for beta and customer builds.
 #define VAGBIT_ALLOW_UNAUTHENTICATED_PROVISIONING 0
@@ -19,39 +19,13 @@
 #define MIBRIDGE_SERIAL_BAUD 921600
 
 /*
- * VAGbit MIBridge T-2CAN v0.5 (MQB 1.1.14 based)
- * ESP32-S3 + external CAN transceiver (e.g. SN65HVD230)
- *
- * This is a single-bus MQB Infotainment CAN emulator.
- * There is NO PQ bus and NO PQ<->MQB translation layer in this version.
- *
- * CAN:
- *   500 kbit/s
- *   Classic CAN / CAN 2.0
- *   ESP32-S3 internal TWAI controller
- *
- * Default pins:
- *   TWAI TX -> GPIO 5
- *   TWAI RX -> GPIO 4
- *
- * Change CAN_TX_PIN / CAN_RX_PIN below to match your wiring.
- *
- * Existing MQB emulator functions are ported from the Uno project,
- * including MFSW, vehicle state, media/phone feedback decoding,
- * status watch and the experimental Bordcomputer LSG 0x0F probe.
- *
- * Network:
- *   Wi-Fi station mode if credentials are configured.
- *   Fallback access point otherwise.
- *
- * OTA:
- *   ArduinoOTA
- *   Browser firmware upload at /update
- *
- * Web UI:
- *   Dashboard and controls at /
- *   JSON state at /api/state
- *   Existing serial commands via /api/command?cmd=...
+ * VAGbit MIBridge for LILYGO T-2CAN (ESP32-S3).
+ * MQB infotainment: internal TWAI, 500 kbit/s.
+ * PQ25 convenience: MCP2515, 100 kbit/s.
+ * PQ Phone 0x2B: verified legacy MFA handshake and optional icons.
+ * MQB Telephone 0x28: passive live signal/battery/name decoding.
+ * Legacy Phone responses take priority over deferred Audio BAP jobs.
+ * Other CAN emulation, diagnostics and shutdown remain unchanged.
  */
 
 // ============================================================
@@ -98,6 +72,7 @@ static constexpr uint32_t PQ_CRANK_HOLD_MS = 1500;
 static constexpr uint32_t PQ_OFF_CONFIRM_MS = 750;
 static constexpr uint32_t PQ_IGNITION_ON_CONFIRM_FRAMES = 3;
 uint8_t pqLastButton = 0;
+static uint32_t pqPhoneLastNavEdgeMs = 0;
 uint8_t pqLightRaw = 0;
 
 // v0.3 tuning - DISPLAY brightness and BUTTON illumination are independent.
@@ -107,7 +82,8 @@ static constexpr uint8_t MIB_DISPLAY_NIGHT_RAW = 85;
 static constexpr uint8_t MIB_BUTTON_DAY_PCT = 0;
 static constexpr uint8_t MIB_BUTTON_NIGHT_PCT = 60;
 // Experimental graceful shutdown; adjust according to 5F CAN traces.
-static constexpr uint32_t MIB_SHUTDOWN_GRACE_MS = 1000UL;
+static constexpr uint32_t MIB_SHUTDOWN_GRACE_MS = 250UL;
+static constexpr uint32_t MIB_SHUTDOWN_LIGHT_RETRY_MS = 60UL;
 // Live configurable brightness values; defaults above are only startup presets.
 uint8_t dayDisplayRaw = MIB_DISPLAY_DAY_RAW;
 uint8_t nightDisplayRaw = MIB_DISPLAY_NIGHT_RAW;
@@ -441,6 +417,9 @@ void sendPqMediaText(const byte *title, byte titleLen, const byte *artist, byte 
                      const byte *album, byte albumLen);
 bool mibShutdownPending = false;
 uint32_t mibShutdownStartedMs = 0;
+uint32_t mibShutdownLightLastTxMs = 0;
+uint8_t mibShutdownLightRetries = 0;
+uint32_t mibShutdownLightTxErrors = 0;
 void applyPqLighting();
 void updateMibShutdown();
 
@@ -1441,6 +1420,8 @@ bool sendPqRadioCaptured(uint8_t n, const uint8_t *data) {
 uint8_t pqRadioBootIndex = 0;
 bool pqRadioBootActive = false;
 uint32_t pqRadioBootNextMs = 0;
+static uint8_t pqRadioBootRetryStreak = 0;
+static uint32_t pqRadioBootAbortCount = 0;
 static const struct { uint8_t n; uint8_t d[8]; } pqRadioBootFrames[] = {
         {8,{0x0C,0x42,0x03,0x00,0x31,0x00,0x03,0x01}},
         {8,{0x80,0x2D,0x4C,0x41,0x03,0x00,0x31,0x00}},
@@ -1479,6 +1460,7 @@ static constexpr uint8_t PQ_RADIO_BOOT_COUNT = sizeof(pqRadioBootFrames)/sizeof(
 void sendPqRadioSetup(bool verbose) {
     pqRadioBootIndex = 0;
     pqRadioBootActive = true;
+    pqRadioBootRetryStreak=0;
     pqRadioBootNextMs = millis();
     pqRadioLastConfigMs = millis(); // Armed; heartbeat deferred until boot complete.
     if (verbose) Serial.println(F("[PQ RADIO] Original 32-frame startup queued (non-blocking)"));
@@ -1491,7 +1473,19 @@ void updatePqRadioReplay() {
     if (pqRadioBootActive) {
         if ((int32_t)(now - pqRadioBootNextMs) < 0) return;
         const auto &frame = pqRadioBootFrames[pqRadioBootIndex];
-        if (!sendPqRadioCaptured(frame.n,frame.d)) return;
+        if (!sendPqRadioCaptured(frame.n,frame.d)) {
+            if(pqRadioBootRetryStreak<255) ++pqRadioBootRetryStreak;
+            pqRadioBootNextMs=now+120UL;
+            if(pqRadioBootRetryStreak>=12) {
+                ++pqRadioBootAbortCount;
+                pqRadioBootActive=false;
+                pqRadioLastHeartbeatMs=now;
+                Serial.printf("[PQ RADIO BOOT ABORT] frame=%u failed=12 aborts=%lu\n",
+                    (unsigned)(pqRadioBootIndex+1),(unsigned long)pqRadioBootAbortCount);
+            }
+            return;
+        }
+        pqRadioBootRetryStreak=0;
         ++pqRadioBootIndex;
         pqRadioBootNextMs = now + 25;
         if (pqRadioBootIndex >= PQ_RADIO_BOOT_COUNT) {
@@ -1581,12 +1575,26 @@ static bool pqPhoneOemSegmentPending = false;
 static uint32_t pqPhoneOemD7LastTx = 0;
 // Interactive Phone page experiment. Disable with "pqphone uifix off".
 static bool pqPhoneUiFixEnabled = true;
+// Known-good PQ25 MFA profile; experimental OEM UI can be selected explicitly.
+static bool pqPhoneOemUiV2Enabled = false;
+void resetPqPhoneOemUiV2();
 static bool pqPhoneD3ReplyPending = false;
 static uint8_t pqPhoneD3Reply[8] = {};
 static bool pqPhonePageRequested = false;
 static bool pqPhonePageTransferActive = false;
 static uint8_t pqPhonePageTransferStep = 0;
 static uint8_t pqPhoneCurrentPage = 1;
+// The requested frame is not proof of what the cluster actually displays.
+// D3 SetGet from the cluster reports its focused frame in payload byte 2.
+static uint8_t pqPhoneClusterFocusedFrame = 0xFFU;
+// Confirm the dedicated recent-calls frame using a real ASG status or D5 ACK.
+static bool pqPhoneRecentFrame2Confirmed = false;
+static bool pqPhoneOverviewFrame1Confirmed = false;
+static uint8_t pqPhoneDesiredFrame = 1U;
+static bool pqPhoneFrameSwitchPending = false;
+static uint32_t pqPhoneFrameSwitchLastTxMs = 0;
+static uint8_t pqPhoneFrameSwitchRetries = 0;
+static uint8_t pqPhoneClusterAsgResponse = 0xFFU;
 static uint32_t pqPhoneLastPageRequestMs = 0;
 static uint32_t pqPhoneD3ReplyCount = 0;
 static uint32_t pqPhonePageTransferCount = 0;
@@ -1599,6 +1607,9 @@ uint8_t pqMusicFrameIndex = 0;
 uint32_t pqMusicNextMs = 0;
 uint32_t pqMusicLastReqMs[3] = {};
 uint32_t pqMusicSent = 0, pqMusicFailed = 0;
+static uint8_t pqMusicRetryStreak = 0;
+static uint32_t pqMusicAbortedTransfers = 0;
+static uint32_t pqMusicLastErrorLogMs = 0;
 // Auto replay once per real ignition ON, after the original 32-frame radio boot.
 bool pqMusicAutoReplayEnabled = true;
 bool pqMusicAutoPending = false;
@@ -1653,7 +1664,7 @@ void queuePqMusicFunctionReplay(uint16_t id,uint8_t len,const uint8_t *d) {
  if(d[0]==0x1A && d[1]==0xC1) group=0;
  if(d[0]==0x1C && d[1]==0x41) group=1;
  if(d[0]==0x1C && d[1]==0x81) group=2;
- if(group<0 || (pqPhoneSessionEnabled && group==0)) return;
+ if(group<0 || ((pqPhoneSessionEnabled || pqPhoneOemUiV2Enabled) && group==0)) return;
  uint32_t now=millis();
  if(pqMusicLastReqMs[group] && now-pqMusicLastReqMs[group]<700UL) return;
  pqMusicLastReqMs[group]=now;
@@ -1666,7 +1677,7 @@ void updatePqMusicFunctionReplay() {
  if (pqMusicAutoPending && pqMusicAutoReplayEnabled &&
      simulateGatewayEnabled && !pqRadioBootActive &&
      !pqMediaPending && (int32_t)(millis()-pqMusicAutoDueMs)>=0) {
-   pqMusicPendingMask |= (pqPhoneSessionEnabled ? 0x06 : 0x07);
+   pqMusicPendingMask |= ((pqPhoneSessionEnabled || pqPhoneOemUiV2Enabled) ? 0x06 : 0x07);
    pqMusicAutoPending=false;
    ++pqMusicAutoRuns;
    Serial.printf("[PQ MUSIC AUTO] boot complete: queued 66F/66C/67D lists run=%lu\n",(unsigned long)pqMusicAutoRuns);
@@ -1675,14 +1686,14 @@ void updatePqMusicFunctionReplay() {
      !pqRadioReplayEnabled || !simulateGatewayEnabled) {
    pqMusicPendingMask=0; pqMusicActiveGroup=-1; return;
  }
- if(pqPhoneSessionEnabled) pqMusicPendingMask &= ~0x01; // preserve Radio+Navi initialization
+ if(pqPhoneSessionEnabled || pqPhoneOemUiV2Enabled) pqMusicPendingMask &= ~0x01; // Preserve Radio and Navigation; Phone owns 0x66F.
  if(pqRadioBootActive || pqMediaPending || pqBapReplyCount) return;
  uint32_t now=millis();
  if(pqMusicActiveGroup<0) {
    if(!pqMusicPendingMask) return;
    for(uint8_t i=0;i<3;i++) if(pqMusicPendingMask&(1U<<i)) {
      pqMusicActiveGroup=i; pqMusicPendingMask &= ~(1U<<i);
-     pqMusicFrameIndex=0; pqMusicNextMs=now; break;
+     pqMusicFrameIndex=0; pqMusicRetryStreak=0; pqMusicNextMs=now; break;
    }
  }
  if((int32_t)(now-pqMusicNextMs)<0) return;
@@ -1692,7 +1703,30 @@ void updatePqMusicFunctionReplay() {
  else if(pqMusicActiveGroup==1) { frames=pqMusicRadio; count=sizeof(pqMusicRadio)/sizeof(pqMusicRadio[0]);txId=0x66C; }
  else { frames=pqMusicNavi; count=sizeof(pqMusicNavi)/sizeof(pqMusicNavi[0]);txId=0x67D; }
  const PqMusicFrame &f=frames[pqMusicFrameIndex];
- if(!sendPqFrame(txId,f.len,f.bytes)) { ++pqMusicFailed; if(autoDiagEnabled && (pqMusicFailed==1 || pqMusicFailed%10==0)) Serial.printf("[AUTO MUSIC ERROR] t=%lu id=%03X group=%d seg=%u failures=%lu\n",(unsigned long)now,txId,pqMusicActiveGroup,pqMusicFrameIndex+1,(unsigned long)pqMusicFailed); pqMusicNextMs=now+30; return; }
+ if(!sendPqFrame(txId,f.len,f.bytes)) {
+   ++pqMusicFailed;
+   if(pqMusicRetryStreak<255) ++pqMusicRetryStreak;
+   if(pqMusicRetryStreak>=12) {
+     ++pqMusicAbortedTransfers;
+     Serial.printf("[PQ BAP ABORT] id=%03X group=%d segment=%u attempts=%u aborted=%lu\n",
+         txId,(int)pqMusicActiveGroup,(unsigned)(pqMusicFrameIndex+1),
+         (unsigned)pqMusicRetryStreak,(unsigned long)pqMusicAbortedTransfers);
+     pqMusicActiveGroup=-1;
+     pqMusicFrameIndex=0;
+     pqMusicRetryStreak=0;
+     pqMusicNextMs=now+600UL;
+     return;
+   }
+   if(now-pqMusicLastErrorLogMs>=1000UL) {
+     pqMusicLastErrorLogMs=now;
+     Serial.printf("[PQ BAP RETRY] id=%03X group=%d segment=%u attempt=%u pqTxErrors=%lu\n",
+         txId,(int)pqMusicActiveGroup,(unsigned)(pqMusicFrameIndex+1),
+         (unsigned)pqMusicRetryStreak,(unsigned long)pqTxErrors);
+   }
+   pqMusicNextMs=now+120UL;
+   return;
+ }
+ pqMusicRetryStreak=0;
  ++pqMusicSent;
  if(pqBapTraceEnabled || autoDiagEnabled) Serial.printf("[PQ MUSIC TX] t=%lu id=%03X group=%d segment=%u/%u\n",(unsigned long)now,txId,pqMusicActiveGroup,pqMusicFrameIndex+1,count);
  ++pqMusicFrameIndex; pqMusicNextMs=now+20;
@@ -1742,6 +1776,9 @@ void queuePqBapConfigReply(uint16_t id,uint8_t dlc,const uint8_t *b) {
     pqBapReplyTail=(pqBapReplyTail+1)%PQ_BAP_REPLY_CAPACITY;
     ++pqBapReplyCount; ++pqBapReplyQueued;
 }
+static uint32_t pqBapReplyNextRetryMs=0;
+static uint8_t pqBapReplyRetryStreak=0;
+static uint32_t pqBapReplyDropped=0;
 void updatePqBapReplies() {
     if (!pqBapReplyCount) return;
     if (!pqBapReplyEnabled || !pqRadioReplayEnabled || !pqTxEnabled ||
@@ -1753,7 +1790,22 @@ void updatePqBapReplies() {
     uint32_t now=millis();
     PqBapReply &r=pqBapReplyQueue[pqBapReplyHead];
     if ((int32_t)(now-r.due)<0) return;
-    if (!sendPqFrame(r.id,r.dlc,r.d)) {++pqBapReplyErrors;return;}
+    if ((int32_t)(now-pqBapReplyNextRetryMs)<0) return;
+    if (!sendPqFrame(r.id,r.dlc,r.d)) {
+        ++pqBapReplyErrors;
+        if(pqBapReplyRetryStreak<255) ++pqBapReplyRetryStreak;
+        pqBapReplyNextRetryMs=now+120UL;
+        if(pqBapReplyRetryStreak>=6) {
+            ++pqBapReplyDropped;
+            pqBapReplyRetryStreak=0;
+            pqBapReplyHead=(pqBapReplyHead+1)%PQ_BAP_REPLY_CAPACITY;
+            --pqBapReplyCount;
+            Serial.printf("[PQ BAP REPLY DROP] total=%lu pqErrors=%lu\n",
+                (unsigned long)pqBapReplyDropped,(unsigned long)pqTxErrors);
+        }
+        return;
+    }
+    pqBapReplyRetryStreak=0;
     ++pqBapReplySent;
     if (pqBapTraceEnabled) Serial.printf("[PQ REPLY] t=%lu id=%03X queued=%lu sent=%lu\n",
        (unsigned long)now,r.id,(unsigned long)pqBapReplyQueued,(unsigned long)pqBapReplySent);
@@ -1765,12 +1817,18 @@ extern bool pqPhoneOemMenuEnabled;
 extern bool pqPhoneOemMenuActive;
 extern uint8_t pqPhoneOemMenuStep;
 extern uint32_t pqPhoneOemMenuDue;
+static void resetPqPhoneLegacyIconStartup();
+static void resetMqbPhoneLive();
+static uint8_t pqPhoneLegacyRecoveryAttempts = 0;
 void applyPqIgnition(bool on)
 {
     if (pqIgnitionKnown && pqIgnitionState == on) return;
     pqIgnitionKnown = true;
     pqIgnitionState = on;
+    resetPqPhoneLegacyIconStartup();
+    pqPhoneLegacyRecoveryAttempts = 0;
     if (!on) {
+        resetMqbPhoneLive();
         pqCrankHoldUntilMs = 0;
         pqOffCandidateSinceMs = 0;
         pqLightOnlySinceMs = 0;
@@ -1786,8 +1844,19 @@ void applyPqIgnition(bool on)
     Serial.printf("[PQ] IGNITION %s -> MQB gateway %s\n", on ? "ON" : "OFF", on ? "START" : "SHUTDOWN");
     if (!on) {
         pqBapReplyCount=0; pqBapReplyHead=pqBapReplyTail=0;
+        // Discard incomplete BAP transactions when Terminal 15 switches OFF.
+        // Otherwise they can block Phone, Audio and NAVI on the next ignition cycle.
+        pqMediaPending=false;
+        pqMediaQueuedLength=0;
+        pqMediaQueuedOffset=0;
+        pqMediaQueuedSequence=0;
         pqMusicAutoPending=false;
         pqMusicPendingMask=0; pqMusicActiveGroup=-1;
+        pqMusicFrameIndex=0;
+        pqRadioBootActive=false;
+        pqRadioBootIndex=0;
+        pqRadioLastConfigMs=0;
+        pqRadioLastHeartbeatMs=0;
         pqTextTestPending=false;
         pqAudioLivePending=false;
         pqAudioLiveLastSent[0]='\0';
@@ -1803,6 +1872,11 @@ void applyPqIgnition(bool on)
         pqNaviRecoveryPending=false;
         pqNaviRepeatedRequests=0;
     } else {
+        // Explicitly replay the radio BAP boot after every real ignition cycle.
+        pqRadioLastConfigMs=0;
+        pqRadioBootActive=false;
+        pqRadioBootIndex=0;
+        pqMusicFrameIndex=0;
         pqAudioIgnitionOnMs=millis();
         pqAudioLastRecoveryMs=0;
         pqAudioRecoveryAttempts=0;
@@ -1810,7 +1884,8 @@ void applyPqIgnition(bool on)
     if(on && pqMusicAutoReplayEnabled) {
         pqMusicAutoPending=true;
         // The boot replay lasts ~800 ms, and the MFA may need time to initialise.
-        pqMusicAutoDueMs=millis()+1300UL;
+        // Leave the early window to radio boot + persistent OEM Phone replay.
+        pqMusicAutoDueMs=millis()+4200UL;
         Serial.println(F("[PQ MUSIC AUTO] scheduled for after PQ radio boot"));
     }
     if(on && pqAudioLiveEnabled && !pqAudioHasMetadata) {
@@ -1831,7 +1906,7 @@ void applyPqIgnition(bool on)
         pqPhoneOemMenuActive = false;
         pqPhoneOemMenuEnabled = true;
         pqPhoneOemMenuStep = 0;
-        pqPhoneOemMenuDue = millis() + 2000UL;
+        pqPhoneOemMenuDue = millis() + 650UL;
         Serial.println(F("[PQ PHONE AUTO] OEM replay scheduled after ignition ON"));
     }
 }
@@ -1873,6 +1948,8 @@ void forwardMqbDiagnostic(uint32_t id, bool extended, uint8_t n, const uint8_t *
 }
 
 void queuePqPhoneOemRequest(uint16_t id, uint8_t len, const uint8_t *data);
+static void handlePqPhoneAcceptButton(uint8_t keyCode, const uint8_t *frame);
+static bool handlePqPhoneRecentKey(uint8_t keyCode, const uint8_t *frame);
 
 void onPqFrame(const struct can_frame &f)
 {
@@ -2002,6 +2079,27 @@ void onPqFrame(const struct can_frame &f)
     if (id == 0x5C1 && f.can_dlc >= 4) {
         pqLastMfsw = now;
         const uint8_t button = b[0];
+        // The OEM secondary-display OK key is 0x28. Its third byte can be
+        // a counter rather than a fixed press bit on some PQ25 clusters.
+        // A new key edge dispatches OK by live call state: answer ringing,
+        // hang up active/held/dialing. State and focus guards are enforced
+        // inside handlePqPhoneAcceptButton().
+        // PQ Secondary Display navigation uses 0x22/0x23/0x28/0x29.
+        // Unlike the basic MFSW keys, byte 2 is a rolling counter here.
+        if((button == 0x22U || button == 0x23U ||
+            button == 0x28U || button == 0x29U) &&
+           b[1] == 0U && (b[3] & 0x40U) != 0U) {
+            const bool repeatArrow=(button==0x22U || button==0x23U) &&
+                pqPhoneLastNavEdgeMs && (uint32_t)(now-pqPhoneLastNavEdgeMs)>=420UL;
+            if(pqLastButton != button || repeatArrow) {
+                const bool consumed=handlePqPhoneRecentKey(button,b);
+                if(!consumed && button == 0x28U)
+                    handlePqPhoneAcceptButton(button,b);
+                pqPhoneLastNavEdgeMs=now;
+            }
+            pqLastButton = button;
+            return;
+        }
         const bool pressed = b[2] == 1 && button != 0;
         if (!pressed) { pqLastButton = 0; return; }
         if (button == pqLastButton) return; // suppress 100ms hold repeats
@@ -2052,13 +2150,10 @@ void pollPqCan()
             pqLightOnlySinceMs=0;
             Serial.println(F("[PQ] WARNING: 0x531 timeout; waiting for recovery, last state retained"));
         }
-        // A missing terminal signal must not keep the MIB awake indefinitely.
-        // Require a much longer outage than any normal crank/terminal transition.
-        if (pqIgnitionState && millis()-pqLast531 >= PQ_TERMINAL_LOST_FAILSAFE_MS) {
-            Serial.printf("[PQ FAILSAFE] 0x531 missing for %lu ms; orderly ignition OFF\n",
-                          (unsigned long)(millis()-pqLast531));
-            applyPqIgnition(false);
-        }
+        // 0x531 is not guaranteed to repeat continuously on this PQ installation.
+        // Do not force Terminal 15 OFF merely because its last event is old.
+        // The previous 10-second timeout incorrectly shut down the MIB mid-session.
+        // Genuine 0x531 OFF (0x00) and sustained lighting-only (0xC1) remain handled above.
     }
     if (pqLastMfsw && (millis()-pqLastMfsw)>300) pqLastButton=0;
 }
@@ -2575,16 +2670,28 @@ void applyPqLighting()
     lighting.dimming58xt = night ? buttons : 0;
 }
 
-// Nonblocking completion. Leave the simulated gateway alive for a short time
-// after Terminal 15 falls, while Terminal S remains high. This is a tunable
-// retrofit approximation, NOT a validated OEM network-management trace.
+// Nonblocking completion: a short grace period lets terminal-off and
+// illumination-off frames reach the MIB before gateway NM goes silent.
 void updateMibShutdown()
 {
     if (!mibShutdownPending) return;
-    if ((uint32_t)(millis() - mibShutdownStartedMs) < MIB_SHUTDOWN_GRACE_MS) return;
+    // Reassert button-off during the short shutdown grace; one failed CAN
+    // transmission must not leave the MIB button illumination active.
+    const uint32_t now = millis();
+    if (mibShutdownLightRetries < 4 &&
+        (uint32_t)(now - mibShutdownLightLastTxMs) >= MIB_SHUTDOWN_LIGHT_RETRY_MS) {
+        uint8_t dimmingOff[8] = {};
+        dimmingOff[0] = lighting.dimming58xd;
+        dimmingOff[3] = lighting.photoSensor & 0xFF;
+        dimmingOff[4] = (lighting.photoSensor >> 8) & 0xFF;
+        if (!sendRawCan(0x5F0, false, 8, dimmingOff)) ++mibShutdownLightTxErrors;
+        mibShutdownLightLastTxMs = now;
+        ++mibShutdownLightRetries;
+    }
+    if ((uint32_t)(now - mibShutdownStartedMs) < MIB_SHUTDOWN_GRACE_MS) return;
     mibShutdownPending = false;
-    setIgnitionOff(); // Terminal S -> OFF, remainder already OFF
-    // Keep display brightness unchanged when Terminal S finally turns OFF.
+    setIgnitionOff(); // All terminals were already set OFF on key-off
+    // Keep display brightness unchanged on the final OFF transmission.
     // Only button illumination (58xs/58xt) must be zero. Sending an all-zero
     // 0x5F0 caused the MIB2 panel to dim on ignition OFF in v0.5.9.13.
     lighting.dimming58xs = 0;
@@ -2649,10 +2756,10 @@ void setGatewaySimulation(bool enabled)
     }
     if (mibShutdownPending) return;
 
-    // Phase 1: Terminal 15 and engine OFF. Terminal S stays ON briefly.
+    // Fast shutdown: terminal S and 15 drop together on confirmed PQ ignition OFF.
     // Keep DISPLAY brightness during the shutdown grace period, but switch
     // button illumination 58xs/58xt OFF immediately on Terminal 15 falling.
-    // Keep gateway NM + vehicle CAN alive for a clean MIB shutdown.
+    // Keep gateway NM briefly for reliable terminal-off delivery.
     vehicle.terminal15 = false;
     vehicle.terminalX = false;
     vehicle.terminal50 = false;
@@ -2661,10 +2768,12 @@ void setGatewaySimulation(bool enabled)
     vehicle.engineRpm = 0;
     vehicle.startStopStatus = 0;
     vehicle.startStopDriverRequest = 0;
-    vehicle.terminalS = true;
+    vehicle.terminalS = false;
     mfsw.active = false;
     mfsw.releasePending = false;
     mibShutdownStartedMs = millis();
+    mibShutdownLightLastTxMs = mibShutdownStartedMs;
+    mibShutdownLightRetries = 0;
     mibShutdownPending = true;
 
     // Dimmung_01 0x5F0: DI_KL_58xs and DI_KL_58xt control the
@@ -2678,9 +2787,17 @@ void setGatewaySimulation(bool enabled)
     dimmingOff[3] = lighting.photoSensor & 0xFF;
     dimmingOff[4] = (lighting.photoSensor >> 8) & 0xFF;
     const bool dimmingOffSent = sendRawCan(0x5F0, false, 8, dimmingOff);
-    Serial.printf("[MQB] Button illumination OFF immediately (58xs=0 58xt=0, 0x5F0 TX=%s)\n",
-                  dimmingOffSent ? "OK" : "FAILED; periodic retry remains active");
-    Serial.printf("[MQB] Ignition OFF: Terminal 15=0, S=1, NM alive for %lu ms\n",
+    if (!dimmingOffSent) ++mibShutdownLightTxErrors;
+    // Do not wait for the scheduler's next 100 ms Klemmen_Status_01 frame.
+    // A CAN failure is still retried by the normal scheduler during grace.
+    const uint8_t terminalOff[4] = {
+        klemmenChecksum[klemmenCounter],
+        (uint8_t)(klemmenCounter & 0x0F), 0x00, 0x00
+    };
+    klemmenCounter = (klemmenCounter + 1) & 0x0F;
+    const bool terminalOffSent = sendRawCan(0x3C0, false, 4, terminalOff);
+    Serial.printf("[MQB] Fast shutdown: terminal S/15 OFF 3C0=%s, buttons 5F0=%s, grace=%lu ms\n",
+                  terminalOffSent ? "OK" : "FAILED", dimmingOffSent ? "OK" : "FAILED",
                   (unsigned long)MIB_SHUTDOWN_GRACE_MS);
 }
 
@@ -2697,7 +2814,7 @@ void setup()
 
     Serial.println();
     Serial.println(F("======================================"));
-    Serial.println(F("VAGbit MIBridge v0.5.9.37 Standalone Stability Test"));
+    Serial.println(F("VAGbit MIBridge v0.5.9.65 Automatic Recent Calls + MFA Menu Navigation"));
     Serial.println(F("ESP32-S3 / internal TWAI"));
     Serial.println(F("======================================"));
     Serial.println();
@@ -3155,8 +3272,10 @@ void updatePqPhoneOemMenu() {
   if((int32_t)(now-pqPhoneOemMenuDue)<0) return;
   if(!pqPhoneOemMenuActive) {
     // Preserve ALL three original OEM FunctionLists and allow any pending BAP transfer to finish.
-    if(pqRadioBootActive || pqMediaPending || pqBapReplyCount || pqMusicAutoPending ||
-       pqMusicActiveGroup>=0 || pqMusicPendingMask || pqPhoneTransferActive) return;
+    // Only currently transmitting segmented transfers block Phone startup.
+    // Future/pending BAP jobs are deferred while the OEM Phone sequence runs.
+    if(pqRadioBootActive || pqMediaPending ||
+       pqMusicActiveGroup>=0 || pqPhoneTransferActive) return;
     pqPhoneOemMenuActive=true;
     pqPhoneOemMenuStep=0;
     Serial.println(F("[PQ PHONE OEM] Replay begins; native 66F/66C/67D FunctionLists preserved"));
@@ -3186,7 +3305,19 @@ void updatePqPhoneOemMenu() {
     pqPhonePageTransferActive=false;
     pqPhonePageTransferStep=0;
     pqPhoneCurrentPage=1;
+    pqPhoneClusterFocusedFrame=0xFFU;
+    pqPhoneDesiredFrame=1U;
+    pqPhoneFrameSwitchPending=false;
+    pqPhoneRecentFrame2Confirmed=false;
+    pqPhoneOverviewFrame1Confirmed=false;
+    pqPhoneFrameSwitchLastTxMs=0;
+    pqPhoneFrameSwitchRetries=0;
+    pqPhoneClusterAsgResponse=0xFFU;
     pqPhoneLastPageRequestMs=0;
+    if(pqPhoneOemUiV2Enabled) {
+      resetPqPhoneOemUiV2();
+      pqPhoneOemKeepaliveDue=now+250UL;
+    }
     Serial.println(F("[PQ PHONE OEM] Persistent OEM provider status activated"));
     Serial.println(F("[PQ PHONE OEM] Replay complete. Inspect MFA phone menu; NAVI remains native."));
   }
@@ -3233,8 +3364,2608 @@ static const PqPhoneKeepaliveFrame pqPhoneTestPageFrames[] = {
 static const uint8_t pqPhoneTestPageFrameCount =
     sizeof(pqPhoneTestPageFrames) / sizeof(pqPhoneTestPageFrames[0]);
 
+
+// Request-driven PQ Secondary Display (LSG 0x2B), using the OEM FrameStatus
+// handshake. The original v0.5.9.39 UI is available as a runtime fallback.
+// Static display test values until real phone status is decoded on MQB.
+static bool pqPhoneOemUiBtIconEnabled = true;
+static uint8_t pqPhoneOemUiBatteryBars = 4;
+static uint8_t pqPhoneOemUiSignalBars = 2;
+
+// Start with the verified 48-byte legacy page. Upgrade to icons only after
+// the MFA has requested the page and confirmed active Frame 1 via D3.
+static bool pqPhoneLegacyIconsEnabled = false;
+static bool pqPhoneLegacyIconsAutoEnabled = true;
+static bool pqPhoneLegacyIconsAutoActivated = false;
+static bool pqPhoneLegacyPlainFrameCompleted = false;
+static bool pqPhoneLegacyD5Seen = false;
+static bool pqPhoneLegacyFocusedD3Seen = false;
+static uint32_t pqPhoneLegacyFocusedD3SinceMs = 0;
+static uint32_t pqPhoneLegacyD5SinceMs = 0;
+static uint32_t pqPhoneLegacyPlainFrameMs = 0;
+static constexpr uint32_t PQ_PHONE_LEGACY_RECOVERY_MS = 14000UL;
+static constexpr uint32_t PQ_PHONE_LEGACY_ICONS_SETTLE_MS = 1800UL;
+static bool pqPhoneLegacyTransferUseIcons = false;
+static uint8_t pqPhoneLegacyIconPayload[96];
+static uint8_t pqPhoneLegacyIconPayloadLength = 0;
+static void pqPhoneLegacyRequestRefresh();
+// MQB (LSG 0x28) to PQ (LSG 0x2B) display-only live bridge.
+// This does not alter the OEM replay or the legacy 48-byte startup page.
+struct MqbPhoneLiveStatus {
+  bool setupSeen;
+  bool connected;
+  uint8_t connectionType;
+  bool batteryKnown;
+  uint8_t batteryRaw;
+  uint8_t batteryBars;
+  bool batteryCritical;
+  bool signalKnown;
+  uint8_t signalRaw;
+  uint8_t signalBars;
+  bool nameKnown;
+  char deviceName[51];
+  bool dirty;
+  uint32_t changedMs;
+  uint32_t lastRefreshMs;
+  uint32_t rxSetup;
+  uint32_t rxBattery;
+  uint32_t rxSignal;
+  uint32_t rxName;
+  uint32_t rxNameStarts;
+  uint32_t rxNameRejected;
+};
+
+struct MqbPhoneNameTransfer {
+  bool active;
+  uint32_t canId;
+  uint32_t lastFrameMs;
+  uint16_t total;
+  uint16_t received;
+  uint8_t continuationFamily;
+  uint8_t nextSequence;
+  uint8_t bytes[64];
+};
+
+static bool mqbPhoneLiveEnabled = true;
+static bool mqbPhoneLiveNamesEnabled = true;
+static bool mqbPhoneLiveTraceEnabled = false;
+static MqbPhoneLiveStatus mqbPhoneLive = {};
+static MqbPhoneNameTransfer mqbPhoneNameTransfer = {};
+static uint32_t mqbPhoneLiveRefreshes = 0;
+static constexpr uint32_t MQB_PHONE_NAME_TIMEOUT_MS = 500UL;
+static constexpr uint32_t MQB_PHONE_REFRESH_SETTLE_MS = 350UL;
+static constexpr uint32_t MQB_PHONE_REFRESH_MIN_MS = 1200UL;
+
+static void mqbPhoneMarkChanged() {
+  mqbPhoneLive.dirty = true;
+  mqbPhoneLive.changedMs = millis();
+}
+
+static void resetMqbPhoneCalls();
+static void resetMqbPhoneLive() {
+  memset(&mqbPhoneLive, 0, sizeof(mqbPhoneLive));
+  memset(&mqbPhoneNameTransfer, 0, sizeof(mqbPhoneNameTransfer));
+  mqbPhoneLive.connectionType = 0xFF;
+  mqbPhoneLive.batteryRaw = 0xFF;
+  mqbPhoneLive.signalRaw = 0xFF;
+  resetMqbPhoneCalls();
+}
+
+
+// ============================================================
+// MQB PHONE CALLS (BAP 0x28) -> PQ LEGACY PHONE FRAME 1
+// Display-only. No outgoing CAN commands to answer or reject calls.
+// Decompiled MIB2 CallState_Status: 7 x (4-bit state, 4-bit type,
+// 8-bit options) plus 2 diverted status bytes = 16 BAP payload bytes.
+// State 1=ringing, 2=active, 3=dialing, 4=disconnecting,
+// 5=on-hold, 6=connected, 7=busy, 8=incoming-on-hold.
+// CallInfo_Status: 7 slots of BAPString(name), BAPString(number), category.
+// ============================================================
+
+enum MqbPhoneCallPhase : uint8_t {
+  MQB_CALL_IDLE = 0,
+  MQB_CALL_INCOMING = 1,
+  MQB_CALL_OUTGOING = 2,
+  MQB_CALL_ACTIVE = 3,
+  MQB_CALL_HELD = 4,
+  MQB_CALL_BUSY = 5,
+  MQB_CALL_ENDED = 6
+};
+
+struct MqbPhoneCallSlot {
+  char name[64];
+  char number[42];
+  uint8_t category;
+};
+
+struct MqbPhoneCallStatus {
+  MqbPhoneCallSlot slots[7];
+  MqbPhoneCallPhase phase;
+  uint8_t slot;
+  uint8_t stateRaw;
+  uint8_t typeRaw;
+  uint8_t direction;    // 0=unknown, 1=incoming, 2=outgoing
+  bool demoActive;
+  bool urgent;
+  uint32_t activeSinceMs;
+  uint32_t lastTimerSecond;
+  uint32_t endedAtMs;
+  uint16_t durationSyncRaw[7]; // Diagnostic until timestamp semantics are verified.
+  uint32_t rxDuration;
+  uint32_t lastDurationMs;
+  uint32_t lastStateMs;
+  uint32_t lastInfoMs;
+  uint32_t rxState;
+  uint32_t rxInfo;
+  uint32_t rxRejected;
+  uint32_t rxTimeout;
+};
+
+struct MqbPhoneCallTransfer {
+  bool active;
+  uint32_t canId;
+  uint32_t lastMs;
+  uint16_t total;
+  uint16_t received;
+  uint8_t continuationFamily;
+  uint8_t sequence;
+  uint8_t bytes[1024];
+};
+
+static bool mqbPhoneCallsEnabled = true;
+static bool mqbPhoneCallsTrace = false;
+static MqbPhoneCallStatus mqbPhoneCalls = {};
+static MqbPhoneCallTransfer mqbPhoneStateTransfer = {};
+static MqbPhoneCallTransfer mqbPhoneInfoTransfer = {};
+static MqbPhoneCallTransfer mqbPhoneDurationTransfer = {};
+
+// MQB Telephone BAP history. Query CombinedNumbers 0x31 first, then
+// fall back to MissedCalls 0x2E, ReceivedCalls 0x2F and DialedNumbers 0x30.
+// This bounded cache never changes the proven Phone bootstrap.
+// A TechniSat may report many calls. Keep only the newest ten records.
+// Records have FSG-assigned position IDs.
+static constexpr uint8_t MQB_RECENT_GROUP_LIMIT = 10;
+static constexpr uint8_t MQB_RECENT_GROUPS = 4;
+static constexpr uint8_t MQB_RECENT_TOTAL_LIMIT = 10;
+static constexpr uint8_t MQB_RECENT_FETCH_WINDOW = 2;
+static constexpr uint32_t MQB_RECENT_REPLY_TIMEOUT_MS = 2100UL;
+static constexpr uint32_t MQB_RECENT_REFRESH_INTERVAL_MS = 30000UL;
+static constexpr uint32_t MQB_RECENT_AUTO_START_DELAY_MS = 2500UL;
+
+struct MqbRecentCall {
+  char name[64];
+  char number[42];
+  uint8_t source;            // 0=missed, 1=received, 2=dialed, 3=mixed
+  uint8_t pos;
+  uint8_t numberType;
+  uint8_t callMode;           // Raw 4-bit call mode for CombinedNumbers.
+  uint8_t day, month, year, hour, minute, second;
+  bool valid;
+  bool observedLocally;  // True only for actual live CallInfo/CallState observations.
+  uint32_t observedAtMs;
+};
+
+struct MqbRecentState {
+  bool enabled;
+  bool menu;
+  bool demo;
+  bool scanning;
+  bool pending;
+  bool scanComplete;
+  bool trace;
+  bool listView;          // True: independent, icon-free PQ Frame 2.
+  uint8_t historyAsgChannel; // 0=Phone ASG 0x17332800; 1=experimental 0x17332801.
+  bool segmentedGetArray; // True: BAP start frame even when 4 data bytes fit a single CAN frame.
+  uint8_t listOperation;  // 0=static, 1=up, 2=down (PQ FrameData).
+  uint8_t category;
+  uint8_t offset;
+  uint8_t selected;
+  uint8_t count;
+  uint8_t taid;
+  uint8_t awaitedFn;
+  uint8_t awaitedTaid;
+  // Initial discovery: start=0 is the first record regardless of its position ID.
+  // Subsequent pages use SHIFT + the last actual record position ID.
+  uint8_t requestVariant;  // 0=start0, 1=start1, 2=shift0, 3=reverse+shift0.
+  uint8_t cursorPos;
+  bool cursorKnown;
+  bool pageResyncUsed;
+  uint8_t lastRequestMode;
+  uint8_t lastRequestStart;
+  uint8_t scanNoResponse;
+  uint32_t rxPhoneRaw;
+  uint32_t rxBapConfig;
+  uint32_t rxFunctionList;
+  bool functionListValid;
+  uint8_t functionListBytes[8];  // BAP function support mask, never personal data.
+  uint32_t functionListLastRxMs;
+  uint32_t functionListProbeMs;
+  uint32_t functionListGetTx;
+  uint32_t functionListGetErrors;
+  bool mobileServiceValid;
+  uint8_t mobileServiceBytes[8]; // Function support bitmask for the active mobile service.
+  uint32_t mobileServiceLastRxMs;
+  uint32_t mobileServiceProbeMs;
+  uint32_t mobileServiceGetTx;
+  uint32_t mobileServiceGetErrors;
+  uint32_t rxHistoryOn10;
+  uint32_t rxHistoryOn11;
+  uint8_t totalInCategory[MQB_RECENT_GROUPS];
+  uint8_t receivedInCategory[MQB_RECENT_GROUPS];
+  MqbRecentCall entries[MQB_RECENT_TOTAL_LIMIT];
+  uint32_t lastRequestMs;
+  uint32_t lastScanMs;
+  uint32_t rxArray;
+  uint32_t rxRejected;
+  uint32_t rxTimeout;
+  uint32_t txRequests;
+  uint32_t txErrors;
+  bool dialPending;
+  bool dialTxActive;
+  uint8_t dialSequence;
+  uint16_t dialOffset;
+  uint16_t dialLength;
+  uint8_t dialPayload[100];
+  uint32_t dialLastTxMs;
+  uint32_t dialRequestedMs;
+  uint32_t dialTxCount;
+  uint32_t dialRxResult;
+  uint8_t dialResult;
+};
+
+struct MqbRecentTransfer {
+  bool active;
+  uint32_t id;
+  uint32_t lastMs;
+  uint16_t total;
+  uint16_t received;
+  uint8_t nextSeq;
+  uint8_t family;
+  uint8_t function;
+  uint8_t bytes[896];
+};
+
+static MqbRecentState mqbRecent = {true, false, false, false, false, false, false, true, 0, true};
+static bool pqPhoneRecentScrollPending = false;
+// Connection debounce for automatic read-only GetArray discovery.
+static uint32_t mqbRecentAutoConnectedAtMs = 0;
+static bool mqbRecentCallWasActive = false;
+static MqbRecentTransfer mqbRecentTransfer = {};
+static MqbRecentTransfer mqbRecentFunctionListTransfer = {};
+static MqbRecentTransfer mqbRecentMobileSupportTransfer = {};
+static void mqbRecentReset(bool keepEnabled);
+static void mqbRecentBeginScan();
+static void mqbRecentLearnCompletedCall(uint8_t slot, uint8_t direction, bool answered);
+static void pqPhoneRecentSwitchFrame(uint8_t frame);
+static void mqbRecentDecode(uint32_t id, uint8_t dlc, const uint8_t *data);
+static void updateMqbRecent();
+static bool handlePqPhoneRecentKey(uint8_t keyCode, const uint8_t *frame);
+
+// MQB AcceptCall method (LSG 0x28, function 0x1E).
+// A real cluster OK press on PQ 0x5C1 sends exactly one BAP StartResult.
+// The result must be verified via 0x4A 0x1E or subsequent CallState.
+struct MqbPhoneAcceptControl {
+  bool enabled;
+  bool strictFocus;
+  bool pending;
+  uint32_t requestedAtMs;
+  uint32_t lastAttemptMs;
+  uint32_t txCount;
+  uint32_t txError;
+  uint32_t rxResults;
+  uint8_t lastResult;
+  uint32_t blocked;
+  uint32_t keyCount;
+};
+static MqbPhoneAcceptControl mqbPhoneAccept = {true, true, false, 0, 0, 0, 0, 0, 0xFF, 0, 0};
+
+// MQB Telephone BAP 0x28 / HangupCall 0x1D. Its wire callId is
+// zero-based (0..6), matching the 7 CallState slots exactly.
+// In VW HangupCall.java the FSG adds one before matching PhoneService IDs.
+// This sends no actions for demo calls and never hangs up all calls (0xFF).
+struct MqbPhoneHangupControl {
+  bool enabled;
+  bool strictFocus;
+  bool pending;
+  uint8_t pendingCallId;
+  uint32_t requestedAtMs;
+  uint32_t lastAttemptMs;
+  uint32_t txCount;
+  uint32_t txError;
+  uint32_t rxResults;
+  uint8_t lastResult;
+  uint32_t blocked;
+  uint32_t keyCount;
+};
+static MqbPhoneHangupControl mqbPhoneHangup = {
+  true, true, false, 0xFF, 0, 0, 0, 0, 0, 0xFF, 0, 0
+};
+static constexpr uint32_t MQB_PHONE_HANGUP_MIN_RETRY_MS = 2500UL;
+static constexpr uint32_t MQB_PHONE_HANGUP_RESULT_TIMEOUT_MS = 6000UL;
+static constexpr uint32_t MQB_PHONE_ACCEPT_MIN_RETRY_MS = 2500UL;
+static constexpr uint32_t MQB_PHONE_ACCEPT_RESULT_TIMEOUT_MS = 6000UL;
+static constexpr uint32_t MQB_PHONE_CALL_TIMEOUT_MS = 600UL;
+static constexpr uint32_t MQB_PHONE_CALL_ENDED_HOLD_MS = 2800UL;
+
+static const char* mqbPhoneCallPhaseText(MqbPhoneCallPhase phase) {
+  switch(phase) {
+    case MQB_CALL_INCOMING: return "Incoming call";
+    case MQB_CALL_OUTGOING: return "Dialing";
+    case MQB_CALL_ACTIVE: return "Call active";
+    case MQB_CALL_HELD: return "On hold";
+    case MQB_CALL_BUSY: return "Line busy";
+    case MQB_CALL_ENDED: return "Call ended";
+    default: return "Phone standby";
+  }
+}
+
+static void resetMqbPhoneCalls() {
+  memset(&mqbPhoneCalls, 0, sizeof(mqbPhoneCalls));
+  memset(&mqbPhoneStateTransfer, 0, sizeof(mqbPhoneStateTransfer));
+  memset(&mqbPhoneInfoTransfer, 0, sizeof(mqbPhoneInfoTransfer));
+  memset(&mqbPhoneDurationTransfer, 0, sizeof(mqbPhoneDurationTransfer));
+  mqbPhoneAccept.pending = false;
+  mqbPhoneHangup.pending = false;
+  mqbPhoneHangup.pendingCallId = 0xFF;
+  mqbPhoneCalls.slot = 0xFF;
+}
+
+static void mqbPhoneCallMarkChanged() {
+  mqbPhoneCalls.urgent = true;
+  mqbPhoneMarkChanged();
+}
+
+// Parse BAPString's short or extended length prefix; never search for text
+// heuristically. The source CallInfo serializer uses length-prefixed UTF-8.
+static bool mqbPhoneCallReadString(const uint8_t *raw, uint16_t length,
+                                   uint16_t &position, char *out, size_t capacity) {
+  if(!out || !capacity || position >= length) return false;
+  uint16_t count = raw[position++];
+  if(count & 0x80U) {
+    if(position >= length) return false;
+    count = (uint16_t)(((count & 0x7FU) << 8U) | raw[position++]);
+  }
+  if(count > length-position) return false;
+  size_t used = 0;
+  for(uint16_t i=0; i<count; ++i) {
+    const uint8_t c = raw[position+i];
+    if(c == 0x00U) continue;  // BAP null/empty string.
+    if(c < 0x20U || c == 0x7FU) continue;
+    if(used+1U < capacity) out[used++] = (char)c;
+  }
+  out[used] = '\0';
+  position = (uint16_t)(position+count);
+  return true;
+}
+
+static void mqbPhoneCallProcessInfo(const uint8_t *raw, uint16_t length) {
+  MqbPhoneCallSlot next[7] = {};
+  uint16_t pos = 0;
+  uint8_t parsedSlots = 0;
+  // Bench captures include both six-slot (18-byte empty) and seven-slot
+  // (21-byte empty) variants. Accept either only at a complete slot boundary.
+  for(uint8_t i=0; i<7 && pos<length; ++i) {
+    if(!mqbPhoneCallReadString(raw,length,pos,next[i].name,sizeof(next[i].name)) ||
+       !mqbPhoneCallReadString(raw,length,pos,next[i].number,sizeof(next[i].number)) ||
+       pos >= length) {
+      ++mqbPhoneCalls.rxRejected;
+      if(mqbPhoneCallsTrace)
+        Serial.printf("[MQB CALL INFO] rejected length=%u slot=%u pos=%u\n",
+                      (unsigned)length,(unsigned)i,(unsigned)pos);
+      return;
+    }
+    next[i].category = raw[pos++];
+    ++parsedSlots;
+  }
+  if(parsedSlots < 6U || pos != length) {
+    ++mqbPhoneCalls.rxRejected;
+    return;
+  }
+  ++mqbPhoneCalls.rxInfo;
+  mqbPhoneCalls.lastInfoMs = millis();
+  bool changed = false;
+  for(uint8_t i=0; i<7; ++i) {
+    if(memcmp(&mqbPhoneCalls.slots[i],&next[i],sizeof(MqbPhoneCallSlot)) != 0) {
+      mqbPhoneCalls.slots[i] = next[i];
+      if(mqbPhoneCalls.slot == i && mqbPhoneCalls.phase != MQB_CALL_IDLE)
+        changed = true;
+    }
+  }
+  if(changed) mqbPhoneCallMarkChanged();
+  if(mqbPhoneCallsTrace)
+    Serial.printf("[MQB CALL INFO] complete len=%u activeSlot=%u hasName=%u hasNumber=%u\n",
+                  (unsigned)length,(unsigned)mqbPhoneCalls.slot,
+                  (unsigned)(mqbPhoneCalls.slot < 7 && mqbPhoneCalls.slots[mqbPhoneCalls.slot].name[0]),
+                  (unsigned)(mqbPhoneCalls.slot < 7 && mqbPhoneCalls.slots[mqbPhoneCalls.slot].number[0]));
+}
+
+static uint8_t mqbPhoneCallPriority(uint8_t state) {
+  switch(state) {
+    case 1: case 8: return 7;  // Incoming or call waiting.
+    case 3: return 6;          // Outgoing/dialing.
+    case 2: case 6: return 5;  // Active/connected.
+    case 5: return 4;          // Held.
+    case 7: return 3;          // Busy.
+    case 4: return 2;          // Disconnecting.
+    default: return 0;
+  }
+}
+
+static void mqbPhoneCallProcessState(const uint8_t *raw, uint16_t length) {
+  if(length != 16U) {
+    ++mqbPhoneCalls.rxRejected;
+    return;
+  }
+  ++mqbPhoneCalls.rxState;
+  mqbPhoneCalls.lastStateMs = millis();
+  // Confirm the exact call targeted by HangupCall, even if a different
+  // call remains active or the priority-selected display slot changes.
+  if(mqbPhoneHangup.pending && mqbPhoneHangup.pendingCallId < 7U) {
+    const uint8_t target = mqbPhoneHangup.pendingCallId;
+    const uint8_t targetState = (uint8_t)(raw[target * 2U] >> 4U);
+    if(targetState == 0U || targetState == 4U) {
+      Serial.printf("[MQB PHONE HANGUP] confirmed by CallState callId=%u state=%u\n",
+                    (unsigned)mqbPhoneHangup.pendingCallId, (unsigned)targetState);
+      mqbPhoneHangup.pending = false;
+      mqbPhoneHangup.pendingCallId = 0xFF;
+    }
+  }
+  uint8_t chosen = 0xFF;
+  uint8_t chosenPriority = 0;
+  for(uint8_t i=0; i<7; ++i) {
+    const uint8_t state = (uint8_t)(raw[i*2U] >> 4U);
+    const uint8_t priority = mqbPhoneCallPriority(state);
+    if(priority > chosenPriority) {
+      chosenPriority = priority;
+      chosen = i;
+    }
+  }
+  MqbPhoneCallPhase phase = MQB_CALL_IDLE;
+  uint8_t state = 0;
+  uint8_t type = 0;
+  uint8_t direction = mqbPhoneCalls.direction;
+  if(chosen < 7U) {
+    state = (uint8_t)(raw[chosen*2U] >> 4U);
+    type = (uint8_t)(raw[chosen*2U] & 0x0FU);
+    if(state == 1 || state == 8) { phase=MQB_CALL_INCOMING; direction=1; }
+    else if(state == 3) { phase=MQB_CALL_OUTGOING; direction=2; }
+    else if(state == 2 || state == 6) phase=MQB_CALL_ACTIVE;
+    else if(state == 5) phase=MQB_CALL_HELD;
+    else if(state == 7) phase=MQB_CALL_BUSY;
+    else if(state == 4) phase=MQB_CALL_ENDED;
+  } else if(mqbPhoneCalls.phase != MQB_CALL_IDLE) {
+    phase = MQB_CALL_ENDED;
+    if(mqbPhoneCalls.slot < 7U) chosen=mqbPhoneCalls.slot;
+  }
+  if(phase == MQB_CALL_IDLE && mqbPhoneCalls.phase == MQB_CALL_IDLE) return;
+  // Avoid extending a concluded call's hold timer when idle is repeated.
+  if(phase == MQB_CALL_ENDED && mqbPhoneCalls.phase != MQB_CALL_ENDED)
+    mqbPhoneCalls.endedAtMs = millis();
+  if(phase != MQB_CALL_ENDED) mqbPhoneCalls.endedAtMs = 0;
+  if(phase == MQB_CALL_IDLE) direction = 0;
+  if(!mqbPhoneCalls.demoActive) {
+    if((phase==MQB_CALL_INCOMING || phase==MQB_CALL_OUTGOING) &&
+       (mqbPhoneCalls.phase==MQB_CALL_IDLE || mqbPhoneCalls.phase==MQB_CALL_ENDED))
+      mqbRecentCallWasActive=false;
+    if(phase==MQB_CALL_ACTIVE || phase==MQB_CALL_HELD)
+      mqbRecentCallWasActive=true;
+    if(phase==MQB_CALL_ENDED && mqbPhoneCalls.phase!=MQB_CALL_ENDED) {
+      const uint8_t recordedSlot=chosen<7U?chosen:mqbPhoneCalls.slot;
+      mqbRecentLearnCompletedCall(recordedSlot,direction,mqbRecentCallWasActive);
+      mqbRecentCallWasActive=false;
+    }
+  }
+  const bool changed = phase != mqbPhoneCalls.phase || chosen != mqbPhoneCalls.slot ||
+                       direction != mqbPhoneCalls.direction || state != mqbPhoneCalls.stateRaw;
+  const uint32_t callNow = millis();
+  if(phase == MQB_CALL_ACTIVE || phase == MQB_CALL_HELD) {
+    // Keep counting during hold/resume of the same call. If the device
+    // restarts mid-call this timer starts at the first observed active state.
+    if(mqbPhoneCalls.activeSinceMs == 0U ||
+       (chosen != mqbPhoneCalls.slot && mqbPhoneCalls.slot < 7U) ||
+       mqbPhoneCalls.phase == MQB_CALL_ENDED || mqbPhoneCalls.phase == MQB_CALL_IDLE) {
+      mqbPhoneCalls.activeSinceMs = callNow ? callNow : 1U;
+      mqbPhoneCalls.lastTimerSecond = UINT32_MAX;
+    }
+  } else if(phase == MQB_CALL_INCOMING || phase == MQB_CALL_OUTGOING) {
+    if(chosen != mqbPhoneCalls.slot || mqbPhoneCalls.phase == MQB_CALL_IDLE ||
+       mqbPhoneCalls.phase == MQB_CALL_ENDED) {
+      mqbPhoneCalls.activeSinceMs = 0;
+      mqbPhoneCalls.lastTimerSecond = UINT32_MAX;
+    }
+  } else if(phase == MQB_CALL_ENDED) {
+    mqbPhoneAccept.pending = false;
+  }
+  if(phase == MQB_CALL_ACTIVE && mqbPhoneAccept.pending) {
+    mqbPhoneAccept.pending = false;
+    Serial.println(F("[MQB PHONE ACCEPT] confirmed by CallState ACTIVE"));
+  }
+  mqbPhoneCalls.phase = phase;
+  mqbPhoneCalls.slot = chosen;
+  mqbPhoneCalls.stateRaw = state;
+  mqbPhoneCalls.typeRaw = type;
+  mqbPhoneCalls.direction = direction;
+  if(changed) {
+    mqbPhoneCallMarkChanged();
+    Serial.printf("[MQB PHONE CALL] phase=%s slot=%u state=%u type=%u direction=%u\n",
+                  mqbPhoneCallPhaseText(phase),(unsigned)chosen,(unsigned)state,
+                  (unsigned)type,(unsigned)direction);
+  }
+}
+
+static void mqbPhoneCallProcessDuration(const uint8_t *raw, uint16_t length) {
+  if(length != 14U) { ++mqbPhoneCalls.rxRejected; return; }
+  ++mqbPhoneCalls.rxDuration;
+  mqbPhoneCalls.lastDurationMs = millis();
+  for(uint8_t i=0; i<7U; ++i)
+    mqbPhoneCalls.durationSyncRaw[i] = (uint16_t)((uint16_t(raw[i*2U]) << 8U) | raw[i*2U+1U]);
+  if(mqbPhoneCallsTrace && mqbPhoneCalls.slot<7U)
+    Serial.printf("[MQB PHONE DURATION] CallDurationSync slot=%u raw=%u (not yet calibrated to seconds)\n",
+                  (unsigned)mqbPhoneCalls.slot,
+                  (unsigned)mqbPhoneCalls.durationSyncRaw[mqbPhoneCalls.slot]);
+}
+
+static void mqbPhoneCallComplete(MqbPhoneCallTransfer &transfer, uint8_t function) {
+  if(transfer.received != transfer.total) return;
+  if(!mqbPhoneCalls.demoActive && mqbPhoneCallsEnabled) {
+    if(function == 0x16) mqbPhoneCallProcessState(transfer.bytes,transfer.total);
+    else if(function == 0x17) mqbPhoneCallProcessInfo(transfer.bytes,transfer.total);
+    else if(function == 0x18) mqbPhoneCallProcessDuration(transfer.bytes,transfer.total);
+  }
+  transfer.active = false;
+}
+
+static void mqbPhoneCallDecode(uint32_t id, uint8_t dlc, const uint8_t *data) {
+  if(!mqbPhoneCallsEnabled || !data || !dlc) return;
+  const uint32_t now = millis();
+  MqbPhoneCallTransfer *transfers[] = {&mqbPhoneStateTransfer,&mqbPhoneInfoTransfer,&mqbPhoneDurationTransfer};
+  for(uint8_t i=0; i<3; ++i) {
+    if(transfers[i]->active && now-transfers[i]->lastMs > MQB_PHONE_CALL_TIMEOUT_MS) {
+      transfers[i]->active=false;
+      ++mqbPhoneCalls.rxTimeout;
+    }
+  }
+  if(dlc >= 4U && data[2]==0x4AU &&
+     (data[3]==0x16U || data[3]==0x17U || data[3]==0x18U) &&
+     ((data[0]&0xF0U)==0x80U || (data[0]&0xF0U)==0x90U ||
+      (data[0]&0xF0U)==0xA0U || (data[0]&0xF0U)==0xB0U)) {
+    const uint8_t function = data[3];
+    MqbPhoneCallTransfer &tr = function==0x16 ? mqbPhoneStateTransfer :
+                               function==0x17 ? mqbPhoneInfoTransfer : mqbPhoneDurationTransfer;
+    tr.active=false;
+    const uint16_t total = (uint16_t)(((data[0]&0x0FU)<<8U) | data[1]);
+    if(total==0U || total>sizeof(tr.bytes) ||
+       (function==0x16U && total!=16U) || (function==0x18U && total!=14U)) {
+      ++mqbPhoneCalls.rxRejected;
+      return;
+    }
+    tr.active=true;
+    tr.canId=id;
+    tr.total=total;
+    tr.received=0;
+    tr.lastMs=now;
+    tr.sequence=0;
+    switch(data[0]&0xF0U) {
+      case 0x80U: tr.continuationFamily=0xC0; break;
+      case 0x90U: tr.continuationFamily=0xD0; break;
+      case 0xA0U: tr.continuationFamily=0xE0; break;
+      default: tr.continuationFamily=0xF0; break;
+    }
+    const uint8_t available=(uint8_t)(dlc-4U);
+    const uint8_t take = available<total ? available : (uint8_t)total;
+    if(take) memcpy(tr.bytes,data+4U,take);
+    tr.received=take;
+    if(tr.received==tr.total) mqbPhoneCallComplete(tr,function);
+    return;
+  }
+  for(uint8_t i=0;i<3;++i) {
+    MqbPhoneCallTransfer &tr=*transfers[i];
+    if(!tr.active || tr.canId!=id ||
+       (data[0]&0xF0U)!=tr.continuationFamily ||
+       (data[0]&0x0FU)!=tr.sequence) continue;
+    const uint16_t remaining=(uint16_t)(tr.total-tr.received);
+    const uint8_t take=(uint8_t)((dlc-1U)<remaining?(dlc-1U):remaining);
+    if(take) memcpy(tr.bytes+tr.received,data+1U,take);
+    tr.received=(uint16_t)(tr.received+take);
+    tr.lastMs=now;
+    tr.sequence=(uint8_t)((tr.sequence+1U)&0x0FU);
+    if(tr.received==tr.total) mqbPhoneCallComplete(tr,i==0?0x16:i==1?0x17:0x18);
+    return;
+  }
+}
+
+static void updateMqbPhoneCallDisplay() {
+  const uint32_t now = millis();
+  if(mqbPhoneAccept.pending && now - mqbPhoneAccept.requestedAtMs >=
+     MQB_PHONE_ACCEPT_RESULT_TIMEOUT_MS) {
+    mqbPhoneAccept.pending = false;
+    Serial.println(F("[MQB PHONE ACCEPT] no result/active-state within timeout; no automatic retry"));
+  }
+  if(mqbPhoneHangup.pending && now - mqbPhoneHangup.requestedAtMs >=
+     MQB_PHONE_HANGUP_RESULT_TIMEOUT_MS) {
+    mqbPhoneHangup.pending = false;
+    mqbPhoneHangup.pendingCallId = 0xFF;
+    Serial.println(F("[MQB PHONE HANGUP] no result/end-state within timeout; no automatic retry"));
+  }
+  if(mqbPhoneCallsEnabled && !mqbPhoneCalls.demoActive &&
+     (mqbPhoneCalls.phase == MQB_CALL_ACTIVE || mqbPhoneCalls.phase == MQB_CALL_HELD) &&
+     mqbPhoneCalls.activeSinceMs != 0U) {
+    const uint32_t seconds=(now-mqbPhoneCalls.activeSinceMs)/1000UL;
+    if(seconds != mqbPhoneCalls.lastTimerSecond) {
+      mqbPhoneCalls.lastTimerSecond = seconds;
+      // A timer update should bypass the routine 1.2 s icon refresh limit.
+      mqbPhoneCallMarkChanged();
+    }
+  } else if(mqbPhoneCallsEnabled && mqbPhoneCalls.demoActive &&
+     (mqbPhoneCalls.phase == MQB_CALL_ACTIVE || mqbPhoneCalls.phase == MQB_CALL_HELD) &&
+     mqbPhoneCalls.activeSinceMs != 0U) {
+    const uint32_t seconds=(now-mqbPhoneCalls.activeSinceMs)/1000UL;
+    if(seconds != mqbPhoneCalls.lastTimerSecond) {
+      mqbPhoneCalls.lastTimerSecond = seconds;
+      mqbPhoneCallMarkChanged();
+    }
+  }
+  if(!mqbPhoneCallsEnabled || mqbPhoneCalls.phase!=MQB_CALL_ENDED ||
+     !mqbPhoneCalls.endedAtMs) return;
+  if((uint32_t)(millis()-mqbPhoneCalls.endedAtMs)<MQB_PHONE_CALL_ENDED_HOLD_MS) return;
+  mqbPhoneCalls.phase=MQB_CALL_IDLE;
+  mqbPhoneCalls.slot=0xFF;
+  mqbPhoneCalls.direction=0;
+  mqbPhoneCalls.endedAtMs=0;
+  memset(mqbPhoneCalls.slots,0,sizeof(mqbPhoneCalls.slots));
+  mqbPhoneCallMarkChanged();
+  Serial.println(F("[MQB PHONE CALL] returned to connected-phone status"));
+}
+
+static bool mqbPhoneAcceptCanSend(const char **reason) {
+  if(!mqbPhoneAccept.enabled) { *reason="disabled"; return false; }
+  if(!pqIgnitionState || !simulateGatewayEnabled || !canReady ||
+     !pqPhoneOemKeepaliveEnabled || !pqPhoneLegacyIconsEnabled) {
+    *reason="bridge-not-ready"; return false;
+  }
+  if(mqbPhoneCalls.demoActive) { *reason="demo-never-transmits"; return false; }
+  if(!mqbPhoneCallsEnabled || !mqbPhoneLiveEnabled || !mqbPhoneLive.connected) {
+    *reason="MQB-phone-not-connected"; return false;
+  }
+  if(mqbPhoneCalls.phase != MQB_CALL_INCOMING ||
+     (mqbPhoneCalls.stateRaw != 1U && mqbPhoneCalls.stateRaw != 8U) ||
+     mqbPhoneCalls.slot >= 7U || mqbPhoneCalls.rxState == 0U ||
+     millis()-mqbPhoneCalls.lastStateMs > 60000UL) {
+    *reason="no-fresh-incoming-call"; return false;
+  }
+  if(mqbPhoneAccept.strictFocus && (!pqPhoneLegacyFocusedD3Seen ||
+      pqPhoneCurrentPage != 1U)) {
+    *reason="cluster-phone-page-not-focused"; return false;
+  }
+  if(mqbPhoneAccept.pending || mqbPhoneHangup.pending) {
+    *reason="pending-call-control"; return false;
+  }
+  if(mqbPhoneAccept.lastAttemptMs &&
+     millis()-mqbPhoneAccept.lastAttemptMs < MQB_PHONE_ACCEPT_MIN_RETRY_MS) {
+    *reason="button-debounce"; return false;
+  }
+  *reason="ready";
+  return true;
+}
+
+static bool mqbPhoneAcceptIncomingCall(const char *origin) {
+  const char *reason="unknown";
+  if(!mqbPhoneAcceptCanSend(&reason)) {
+    ++mqbPhoneAccept.blocked;
+    Serial.printf("[MQB PHONE ACCEPT] ignored origin=%s reason=%s focus=%u phase=%s demo=%u\n",
+                  origin,reason,(unsigned)pqPhoneLegacyFocusedD3Seen,
+                  mqbPhoneCallPhaseText(mqbPhoneCalls.phase),(unsigned)mqbPhoneCalls.demoActive);
+    return false;
+  }
+  // BAP Method StartResult (opcode 2) for Telephone 0x28, AcceptCall 0x1E.
+  // The actual TechniSat CAN action must still be verified on the bench.
+  const uint8_t request[2] = {0x2A, 0x1E};
+  mqbPhoneAccept.lastAttemptMs = millis();
+  if(!sendRawCan(0x17332800UL, true, sizeof(request), request)) {
+    ++mqbPhoneAccept.txError;
+    Serial.println(F("[MQB PHONE ACCEPT] TX failed; call not confirmed"));
+    return false;
+  }
+  ++mqbPhoneAccept.txCount;
+  mqbPhoneAccept.pending = true;
+  mqbPhoneAccept.requestedAtMs = millis();
+  Serial.printf("[MQB PHONE ACCEPT] StartResult sent via %s id=17332800 data=2A 1E (awaiting result)\n",origin);
+  return true;
+}
+
+static bool mqbPhoneHangupCanSend(const char **reason) {
+  if(!mqbPhoneHangup.enabled) { *reason="disabled"; return false; }
+  if(!pqIgnitionState || !simulateGatewayEnabled || !canReady ||
+     !pqPhoneOemKeepaliveEnabled || !pqPhoneLegacyIconsEnabled) {
+    *reason="bridge-not-ready"; return false;
+  }
+  if(mqbPhoneCalls.demoActive) { *reason="demo-never-transmits"; return false; }
+  if(!mqbPhoneCallsEnabled || !mqbPhoneLiveEnabled || !mqbPhoneLive.connected) {
+    *reason="MQB-phone-not-connected"; return false;
+  }
+  if(mqbPhoneCalls.rxState == 0U || mqbPhoneCalls.slot >= 7U ||
+     !((mqbPhoneCalls.phase == MQB_CALL_ACTIVE &&
+        (mqbPhoneCalls.stateRaw == 2U || mqbPhoneCalls.stateRaw == 6U)) ||
+       (mqbPhoneCalls.phase == MQB_CALL_HELD && mqbPhoneCalls.stateRaw == 5U) ||
+       (mqbPhoneCalls.phase == MQB_CALL_OUTGOING && mqbPhoneCalls.stateRaw == 3U))) {
+    *reason="no-active-or-dialing-call"; return false;
+  }
+  // BAP CallState may be event-driven rather than periodic. Do not expire a
+  // long conversation just because its last state transition was long ago.
+  if(mqbPhoneHangup.strictFocus && (!pqPhoneLegacyFocusedD3Seen ||
+      pqPhoneCurrentPage != 1U)) {
+    *reason="cluster-phone-page-not-focused"; return false;
+  }
+  if(mqbPhoneAccept.pending || mqbPhoneHangup.pending) {
+    *reason="pending-call-control"; return false;
+  }
+  if(mqbPhoneHangup.lastAttemptMs &&
+     millis()-mqbPhoneHangup.lastAttemptMs < MQB_PHONE_HANGUP_MIN_RETRY_MS) {
+    *reason="button-debounce"; return false;
+  }
+  *reason="ready";
+  return true;
+}
+
+static bool mqbPhoneHangupCurrentCall(const char *origin) {
+  const char *reason="unknown";
+  if(!mqbPhoneHangupCanSend(&reason)) {
+    ++mqbPhoneHangup.blocked;
+    Serial.printf("[MQB PHONE HANGUP] ignored origin=%s reason=%s focus=%u phase=%s demo=%u\n",
+                  origin, reason, (unsigned)pqPhoneLegacyFocusedD3Seen,
+                  mqbPhoneCallPhaseText(mqbPhoneCalls.phase), (unsigned)mqbPhoneCalls.demoActive);
+    return false;
+  }
+  // Telephone BAP LSG 0x28, HangupCall 0x1D, Method StartResult opcode 2.
+  // CallState slot 0..6 is transmitted directly as callId 0..6.
+  // VW HangupCall.java adds one internally when selecting PhoneService ID.
+  // Do not use the 0xFC..0xFF all-calls values.
+  const uint8_t callId = mqbPhoneCalls.slot;
+  const uint8_t request[3] = {0x2A, 0x1D, callId};
+  mqbPhoneHangup.lastAttemptMs = millis();
+  if(!sendRawCan(0x17332800UL, true, sizeof(request), request)) {
+    ++mqbPhoneHangup.txError;
+    Serial.println(F("[MQB PHONE HANGUP] TX failed; hangup not confirmed"));
+    return false;
+  }
+  ++mqbPhoneHangup.txCount;
+  mqbPhoneHangup.pending = true;
+  mqbPhoneHangup.pendingCallId = callId;
+  mqbPhoneHangup.requestedAtMs = millis();
+  Serial.printf("[MQB PHONE HANGUP] StartResult sent via %s id=17332800 data=2A 1D %02X (awaiting result)\n",
+                origin, (unsigned)callId);
+  return true;
+}
+
+
+static const char* mqbRecentGroupName(uint8_t source) {
+  static const char *names[] = {"missed","received","dialed","combined"};
+  return source<4U ? names[source] : "unknown";
+}
+
+static const char* mqbRecentScanName(uint8_t category) {
+  static const char *names[] = {"combined","missed","received","dialed"};
+  return category<MQB_RECENT_GROUPS ? names[category] : "unknown";
+}
+
+static uint8_t mqbRecentScanFunction(uint8_t category) {
+  return category==0U ? 0x31U : (uint8_t)(0x2DU+category);
+}
+
+static bool mqbRecentFunctionSupported(uint8_t function) {
+  if(!mqbRecent.functionListValid || function>=64U) return false;
+  return (mqbRecent.functionListBytes[function/8U] &
+          (uint8_t)(0x80U>>(function%8U))) != 0U;
+}
+
+static void mqbRecentProcessFunctionList(const uint8_t *raw, uint16_t length) {
+  if(length!=8U) {
+    Serial.printf("[MQB RECENT FUNC] unexpected FunctionList size=%u; expected=8\n",
+                  (unsigned)length);
+    return;
+  }
+  memcpy(mqbRecent.functionListBytes,raw,8U);
+  mqbRecent.functionListValid=true;
+  mqbRecent.functionListLastRxMs=millis();
+  ++mqbRecent.rxFunctionList;
+  Serial.printf("[MQB RECENT FUNC] FCT support 2E=%u 2F=%u 30=%u 31=%u bits5=%02X bits6=%02X\n",
+      (unsigned)mqbRecentFunctionSupported(0x2EU),
+      (unsigned)mqbRecentFunctionSupported(0x2FU),
+      (unsigned)mqbRecentFunctionSupported(0x30U),
+      (unsigned)mqbRecentFunctionSupported(0x31U),
+      (unsigned)raw[5],(unsigned)raw[6]);
+}
+
+// VW Telephone 0x28: MobileServiceSupport (BAP function 0x10).
+// Like FunctionList, this is a 64-bit bitmask; the first 16 bits are reserved.
+// A capability may be supported by the head unit but unavailable for the
+// currently connected Bluetooth service. Neither status is a call-history list.
+static bool mqbRecentMobileSupported(uint8_t function) {
+  if(!mqbRecent.mobileServiceValid || function>=64U) return false;
+  return (mqbRecent.mobileServiceBytes[function/8U] &
+          (uint8_t)(0x80U>>(function%8U))) != 0U;
+}
+
+static void mqbRecentPrintMobileSupport() {
+  if(!mqbRecent.mobileServiceValid) {
+    Serial.printf("[MQB RECENT MOBILE] unknown; getTx=%lu getErrors=%lu; use pqphone recent mobile probe\n",
+        (unsigned long)mqbRecent.mobileServiceGetTx,
+        (unsigned long)mqbRecent.mobileServiceGetErrors);
+    return;
+  }
+  Serial.printf("[MQB RECENT MOBILE] known=1 2E=%u 2F=%u 30=%u 31=%u bits5=%02X bits6=%02X lastRxMs=%lu\n",
+      (unsigned)mqbRecentMobileSupported(0x2EU),
+      (unsigned)mqbRecentMobileSupported(0x2FU),
+      (unsigned)mqbRecentMobileSupported(0x30U),
+      (unsigned)mqbRecentMobileSupported(0x31U),
+      (unsigned)mqbRecent.mobileServiceBytes[5],
+      (unsigned)mqbRecent.mobileServiceBytes[6],
+      (unsigned long)mqbRecent.mobileServiceLastRxMs);
+}
+
+static void mqbRecentProcessMobileSupport(const uint8_t *raw, uint16_t length) {
+  if(length!=8U) {
+    Serial.printf("[MQB RECENT MOBILE] unexpected MobileServiceSupport size=%u; expected=8\n",
+       (unsigned)length);
+    return;
+  }
+  memcpy(mqbRecent.mobileServiceBytes,raw,8U);
+  mqbRecent.mobileServiceValid=true;
+  mqbRecent.mobileServiceLastRxMs=millis();
+  mqbRecentPrintMobileSupport();
+}
+
+static bool mqbRecentRequestMobileSupport() {
+  // Read-only BAP Get 0x10 on the previously proven Phone ASG channel.
+  // Do not change the command channel while comparing GetArray channels.
+  if(!canReady || !pqIgnitionState || !simulateGatewayEnabled) {
+    Serial.println(F("[MQB RECENT MOBILE] Get not sent: MQB gateway not ready"));
+    return false;
+  }
+  if(mqbRecent.scanning || mqbRecentFunctionListTransfer.active ||
+     mqbRecentTransfer.active ||
+     (mqbRecent.functionListProbeMs &&
+      millis()-mqbRecent.functionListProbeMs<450UL)) {
+    Serial.println(F("[MQB RECENT MOBILE] busy: finish FunctionList or history scan before probing"));
+    return false;
+  }
+  const uint8_t request[2]={0x1AU,0x10U};
+  const bool sent=sendRawCan(0x17332800UL,true,sizeof(request),request);
+  if(sent) { ++mqbRecent.mobileServiceGetTx; mqbRecent.mobileServiceProbeMs=millis(); }
+  else ++mqbRecent.mobileServiceGetErrors;
+  Serial.printf("[MQB RECENT MOBILE] Get fct=10 id=17332800 sent=%u (waiting for Status 0x10)\n",
+                (unsigned)sent);
+  return sent;
+}
+
+static bool mqbRecentRequestFunctionList() {
+  // Read-only BAP Get of FCT 0x03. A 64-bit FunctionList arrives segmented.
+  const uint8_t request[2]={0x1AU,0x03U};
+  const bool sent=sendRawCan(0x17332800UL,true,sizeof(request),request);
+  if(sent) { ++mqbRecent.functionListGetTx; mqbRecent.functionListProbeMs=millis(); }
+  else ++mqbRecent.functionListGetErrors;
+  Serial.printf("[MQB RECENT FUNC] Get FunctionList sent=%u (wait for segmented 0x03 status)\n",
+                (unsigned)sent);
+  return sent;
+}
+
+static void mqbRecentReset(bool keepEnabled) {
+  const bool enabled=keepEnabled ? mqbRecent.enabled : true;
+  const bool listView=mqbRecent.listView;
+  const uint8_t historyChannel=mqbRecent.historyAsgChannel;
+  const bool segmented=mqbRecent.segmentedGetArray;
+  memset(&mqbRecent,0,sizeof(mqbRecent));
+  memset(&mqbRecentTransfer,0,sizeof(mqbRecentTransfer));
+  memset(&mqbRecentFunctionListTransfer,0,sizeof(mqbRecentFunctionListTransfer));
+  memset(&mqbRecentMobileSupportTransfer,0,sizeof(mqbRecentMobileSupportTransfer));
+  mqbRecent.historyAsgChannel=historyChannel;
+  mqbRecent.segmentedGetArray=segmented;
+  mqbRecent.enabled=enabled;
+  mqbRecent.listView=listView;
+  mqbRecentAutoConnectedAtMs=0;
+  mqbRecent.dialResult=0xFF;
+}
+
+static uint32_t mqbRecentSortKey(const MqbRecentCall &entry) {
+  if(entry.month<1U || entry.month>12U || entry.day<1U || entry.day>31U ||
+     entry.hour>23U || entry.minute>59U || entry.second>59U) return 0;
+  return ((uint32_t)entry.year<<26U) | ((uint32_t)entry.month<<22U) |
+         ((uint32_t)entry.day<<17U) | ((uint32_t)entry.hour<<12U) |
+         ((uint32_t)entry.minute<<6U) | entry.second;
+}
+
+static void mqbRecentSort() {
+  // Sort newest to oldest; timestamp-less entries remain at the end.
+  for(uint8_t i=1;i<mqbRecent.count;i++) {
+    const MqbRecentCall item=mqbRecent.entries[i];
+    uint8_t j=i;
+    while(j>0 && mqbRecentSortKey(mqbRecent.entries[j-1]) < mqbRecentSortKey(item)) {
+      mqbRecent.entries[j]=mqbRecent.entries[j-1];
+      --j;
+    }
+    mqbRecent.entries[j]=item;
+  }
+}
+
+static void mqbRecentBeginScan() {
+  if(!mqbRecent.enabled || !mqbPhoneLive.connected ||
+     !canReady || !simulateGatewayEnabled) {
+    Serial.println(F("[MQB RECENT] cannot query: phone/bridge not ready"));
+    return;
+  }
+  mqbRecent.demo=false;
+  uint8_t kept=0;
+  for(uint8_t i=0; i<mqbRecent.count; ++i) {
+    if(mqbRecent.entries[i].observedLocally)
+      mqbRecent.entries[kept++]=mqbRecent.entries[i];
+  }
+  for(uint8_t i=kept;i<MQB_RECENT_TOTAL_LIMIT;i++)
+    memset(&mqbRecent.entries[i],0,sizeof(mqbRecent.entries[i]));
+  mqbRecent.count=kept;
+  mqbRecent.selected=0;
+  mqbRecent.requestVariant=0;
+  mqbRecent.cursorPos=0;
+  mqbRecent.cursorKnown=false;
+  mqbRecent.pageResyncUsed=false;
+  mqbRecent.lastRequestMode=0;
+  mqbRecent.lastRequestStart=0;
+  mqbRecent.scanNoResponse=0;
+  memset(mqbRecent.totalInCategory,0,sizeof(mqbRecent.totalInCategory));
+  memset(mqbRecent.receivedInCategory,0,sizeof(mqbRecent.receivedInCategory));
+  mqbRecent.category=0;
+  mqbRecent.offset=0;
+  mqbRecent.scanning=true;
+  mqbRecent.pending=false;
+  mqbRecent.scanComplete=false;
+  mqbRecent.lastScanMs=millis();
+  mqbPhoneCallMarkChanged();
+  Serial.println(F("[MQB RECENT] GetArray scan started: combined -> missed / received / dialed fallback"));
+  if(!mqbRecent.functionListValid &&
+     (!mqbRecent.functionListProbeMs ||
+      millis()-mqbRecent.functionListProbeMs>=3000UL))
+    mqbRecentRequestFunctionList();
+}
+
+static bool mqbRecentReadString(const uint8_t *raw, uint16_t length,
+                                uint16_t &position, char *out, size_t capacity) {
+  return mqbPhoneCallReadString(raw,length,position,out,capacity);
+}
+
+static void mqbRecentLearnCompletedCall(uint8_t slot, uint8_t direction, bool answered) {
+  if(!mqbRecent.enabled || mqbPhoneCalls.demoActive ||
+     !mqbPhoneLive.connected || slot>=7U) return;
+  const MqbPhoneCallSlot &call=mqbPhoneCalls.slots[slot];
+  // No fabricated telephone numbers, but an unknown caller can still be displayed.
+  MqbRecentCall entry={};
+  strncpy(entry.name,call.name,sizeof(entry.name)-1U);
+  strncpy(entry.number,call.number,sizeof(entry.number)-1U);
+  entry.source=(direction==2U) ? 2U : (answered ? 1U : 0U);
+  entry.valid=true;
+  entry.observedLocally=true;
+  entry.observedAtMs=millis();
+  // Do not store redundant repeats of a single CallState END event.
+  if(mqbRecent.count && mqbRecent.entries[0].observedLocally &&
+     entry.observedAtMs-mqbRecent.entries[0].observedAtMs<2500UL &&
+     strcmp(entry.number,mqbRecent.entries[0].number)==0 &&
+     entry.source==mqbRecent.entries[0].source) return;
+  if(mqbRecent.count>=MQB_RECENT_TOTAL_LIMIT)
+    mqbRecent.count=MQB_RECENT_TOTAL_LIMIT-1U;
+  for(uint8_t i=mqbRecent.count;i>0U;--i)
+    mqbRecent.entries[i]=mqbRecent.entries[i-1U];
+  mqbRecent.entries[0]=entry;
+  ++mqbRecent.count;
+  mqbRecent.selected=0U;
+  mqbPhoneCallMarkChanged();
+  Serial.printf("[MQB RECENT LEARN] recorded %s live call; name=%u number=%u cached=%u\n",
+     mqbRecentGroupName(entry.source),(unsigned)(entry.name[0]!=0),
+     (unsigned)(entry.number[0]!=0),(unsigned)mqbRecent.count);
+}
+
+static bool mqbRecentSameHistoricCall(const MqbRecentCall &a,
+                                      const MqbRecentCall &b) {
+  // Never combine distinct live observations just because their number matches.
+  if(a.observedLocally || b.observedLocally) return false;
+  if(!a.valid || !b.valid || !a.year || !b.year ||
+     !a.month || !b.month || !a.day || !b.day) return false;
+  if(a.year!=b.year || a.month!=b.month || a.day!=b.day ||
+     a.hour!=b.hour || a.minute!=b.minute || a.second!=b.second) return false;
+  if(a.number[0] && b.number[0]) return strcmp(a.number,b.number)==0;
+  return !a.number[0] && !b.number[0] && a.name[0] && b.name[0] &&
+         strcmp(a.name,b.name)==0;
+}
+
+static bool mqbRecentStoreHistoricCall(const MqbRecentCall &entry) {
+  if(!entry.name[0] && !entry.number[0]) return false;
+  for(uint8_t i=0;i<mqbRecent.count;i++) {
+    if(mqbRecentSameHistoricCall(mqbRecent.entries[i],entry)) return false;
+  }
+  if(mqbRecent.count>=MQB_RECENT_TOTAL_LIMIT) return false;
+  mqbRecent.entries[mqbRecent.count++]=entry;
+  return true;
+}
+
+static void mqbRecentNextCategory() {
+  const uint8_t finished=mqbRecent.category;
+  const uint8_t total=finished<MQB_RECENT_GROUPS ?
+      mqbRecent.totalInCategory[finished] : 0U;
+  const uint8_t parsed=finished<MQB_RECENT_GROUPS ?
+      mqbRecent.offset : 0U;
+  const bool complete=total==0U || parsed>=total;
+  Serial.printf("[MQB RECENT PAGE] category=%s fetched=%u total=%u complete=%u cached=%u\n",
+      mqbRecentScanName(finished),(unsigned)parsed,(unsigned)total,
+      (unsigned)complete,(unsigned)mqbRecent.count);
+  // Skip redundant per-type lists only after the combined list has actually
+  // yielded all its records; a partly available combined list needs fallback.
+  if(mqbRecent.count>=MQB_RECENT_TOTAL_LIMIT ||
+     (finished==0U && total>0U && complete &&
+      mqbRecent.receivedInCategory[0U]>=total)) {
+    mqbRecent.category=MQB_RECENT_GROUPS;
+  } else ++mqbRecent.category;
+  mqbRecent.offset=0;
+  mqbRecent.cursorPos=0;
+  mqbRecent.cursorKnown=false;
+  mqbRecent.pageResyncUsed=false;
+  mqbRecent.requestVariant=0;
+  mqbRecent.pending=false;
+  if(mqbRecent.category>=MQB_RECENT_GROUPS) {
+    mqbRecent.scanning=false;
+    mqbRecent.scanComplete=true;
+    mqbRecentSort();
+    if(mqbRecent.selected>=mqbRecent.count) mqbRecent.selected=0;
+    mqbPhoneCallMarkChanged();
+    if(mqbRecent.rxArray==0U && mqbRecent.scanNoResponse>=MQB_RECENT_GROUPS)
+      Serial.println(F("[MQB RECENT] NO MQB HISTORY RESPONSE"));
+    Serial.printf("[MQB RECENT] complete: %u entries, rx=%lu rejected=%lu timeouts=%lu\n",
+       (unsigned)mqbRecent.count,(unsigned long)mqbRecent.rxArray,
+       (unsigned long)mqbRecent.rxRejected,(unsigned long)mqbRecent.rxTimeout);
+  }
+}
+
+static void mqbRecentTryNextStart() {
+  if(mqbRecent.offset==0U && mqbRecent.requestVariant<3U) {
+    ++mqbRecent.requestVariant;
+    mqbRecent.pending=false;
+    Serial.printf("[MQB RECENT PAGE] empty/invalid starting position, probing variant=%u\n",
+       (unsigned)mqbRecent.requestVariant);
+  } else {
+    mqbRecentNextCategory();
+  }
+}
+
+static void mqbRecentProcessArray(uint8_t function, const uint8_t *raw, uint16_t length) {
+  if(!mqbRecent.scanning || !mqbRecent.pending ||
+     function!=mqbRecent.awaitedFn || length<5U) return;
+  const uint8_t asgTaid=raw[0];
+  if((asgTaid & 0x0FU) != mqbRecent.awaitedTaid) return;
+  const uint8_t total=raw[1];
+  const uint8_t mode=raw[2];
+  const uint8_t recordAddress=(uint8_t)(mode&0x0FU);
+  if(recordAddress!=0U || (mode&0x80U)) {
+    ++mqbRecent.rxRejected;
+    Serial.printf("[MQB RECENT PAGE] unsupported array mode=%02X fct=%02X\n",
+                  (unsigned)mode,(unsigned)function);
+    mqbRecent.pending=false;
+    mqbRecentTryNextStart();
+    return;
+  }
+  const uint8_t start=raw[3], records=raw[4];
+  uint16_t position=5;
+  uint8_t parsed=0;
+  MqbRecentCall temporary[MQB_RECENT_FETCH_WINDOW]={};
+  bool valid=(records<=MQB_RECENT_FETCH_WINDOW);
+  for(uint8_t i=0;i<records && valid;i++) {
+    MqbRecentCall &entry=temporary[i];
+    entry.source=mqbRecent.category==0U ? 3U : (uint8_t)(mqbRecent.category-1U);
+    entry.pos=(uint8_t)(start+i);
+    if(mode&0x40U) {
+      if(position>=length) {valid=false;break;}
+      entry.pos=raw[position++];
+    }
+    if(!mqbRecentReadString(raw,length,position,entry.name,sizeof(entry.name)) ||
+       position>=length) {valid=false;break;}
+    const uint8_t typeAndMode=raw[position++];
+    if(function==0x31U) {
+      entry.numberType=(uint8_t)(typeAndMode>>4U);
+      entry.callMode=(uint8_t)(typeAndMode&0x0FU);
+      // CombinedNumbers callMode: received=1, dialed=2, missed=3.
+      if(entry.callMode==1U) entry.source=1U;
+      else if(entry.callMode==2U) entry.source=2U;
+      else if(entry.callMode==3U) entry.source=0U;
+    } else entry.numberType=typeAndMode;
+    if(!mqbRecentReadString(raw,length,position,entry.number,sizeof(entry.number)) ||
+       position+6U>length) {valid=false;break;}
+    entry.day=raw[position++]; entry.month=raw[position++];
+    entry.year=raw[position++]; entry.hour=raw[position++];
+    entry.minute=raw[position++]; entry.second=raw[position++];
+    entry.valid=true;
+    ++parsed;
+  }
+  if(!valid || parsed!=records || position!=length ||
+     start!=mqbRecent.lastRequestStart) {
+    ++mqbRecent.rxRejected;
+    Serial.printf("[MQB RECENT PAGE] rejected fct=%02X start=%u expected=%u records=%u bytes=%u pos=%u\n",
+      (unsigned)function,(unsigned)start,
+      (unsigned)mqbRecent.lastRequestStart,(unsigned)records,
+      (unsigned)length,(unsigned)position);
+    mqbRecent.pending=false;
+    mqbRecentTryNextStart();
+    return;
+  }
+  mqbRecent.pending=false;
+  ++mqbRecent.rxArray;
+  mqbRecent.totalInCategory[mqbRecent.category]=total;
+  if(mqbRecent.trace) {
+    Serial.printf("[MQB RECENT PAGE] fct=%02X total=%u startId=%u responseMode=%02X records=%u cursor=%u offset=%u\n",
+       (unsigned)function,(unsigned)total,(unsigned)start,(unsigned)mode,
+       (unsigned)records,(unsigned)mqbRecent.cursorPos,(unsigned)mqbRecent.offset);
+  }
+  if(records==0U) {
+    if(total>0U && mqbRecent.offset==0U) {
+      // The list can use arbitrary position IDs; start=1 can be absent while
+      // start=0 means first available element (VW ArrayUtils#getIndexInList).
+      mqbRecentTryNextStart();
+    } else if(total>mqbRecent.offset && !mqbRecent.pageResyncUsed) {
+      // The list may have changed between pages. Restart only once and dedupe.
+      mqbRecent.pageResyncUsed=true;
+      mqbRecent.offset=0;
+      mqbRecent.cursorKnown=false;
+      mqbRecent.requestVariant=0;
+      Serial.println(F("[MQB RECENT PAGE] cursor no longer valid, one resync from start=0"));
+    } else {
+      mqbRecentNextCategory();
+    }
+    return;
+  }
+  const uint8_t lastPosition=temporary[records-1U].pos;
+  if(mqbRecent.offset>0U && mqbRecent.cursorKnown &&
+     (mode&0x40U) && lastPosition==mqbRecent.cursorPos) {
+    ++mqbRecent.rxRejected;
+    Serial.println(F("[MQB RECENT PAGE] no cursor advancement; stopping category"));
+    mqbRecentNextCategory();
+    return;
+  }
+  uint8_t added=0U;
+  for(uint8_t i=0;i<parsed;i++) {
+    if(mqbRecentStoreHistoricCall(temporary[i])) ++added;
+  }
+  mqbRecent.receivedInCategory[mqbRecent.category]=
+      (uint8_t)(mqbRecent.receivedInCategory[mqbRecent.category]+added);
+  mqbRecent.offset=(uint8_t)(mqbRecent.offset+parsed);
+  mqbRecent.cursorPos=lastPosition;
+  mqbRecent.cursorKnown=(mode&0x40U)!=0U;
+  mqbRecent.requestVariant=0U;
+  Serial.printf("[MQB RECENT PAGE] %s loaded=%u/%u added=%u lastPosId=%u cursorValid=%u cached=%u\n",
+     mqbRecentScanName(mqbRecent.category),(unsigned)mqbRecent.offset,
+     (unsigned)total,(unsigned)added,(unsigned)lastPosition,
+     (unsigned)mqbRecent.cursorKnown,(unsigned)mqbRecent.count);
+  mqbPhoneCallMarkChanged();
+  if(mqbRecent.offset>=total ||
+     mqbRecent.offset>=MQB_RECENT_GROUP_LIMIT ||
+     mqbRecent.count>=MQB_RECENT_TOTAL_LIMIT ||
+     !mqbRecent.cursorKnown) {
+    if(!mqbRecent.cursorKnown && mqbRecent.offset<total)
+      Serial.println(F("[MQB RECENT PAGE] no transmitted position IDs; cannot page safely"));
+    mqbRecentNextCategory();
+  }
+}
+
+static void mqbRecentHandlePayload(uint8_t function, const uint8_t *raw, uint16_t length) {
+  if(function==0x03U) mqbRecentProcessFunctionList(raw,length);
+  else if(function==0x10U) mqbRecentProcessMobileSupport(raw,length);
+  else if(function>=0x2EU && function<=0x31U)
+    mqbRecentProcessArray(function,raw,length);
+}
+
+static void mqbRecentDecode(uint32_t id, uint8_t dlc, const uint8_t *data) {
+  if(!mqbRecent.enabled || !data || !dlc ||
+     (id!=0x17332810UL && id!=0x17332811UL)) return;
+  const uint32_t now=millis();
+  const uint8_t kind=(uint8_t)(data[0]&0xF0U);
+  const bool first=(kind==0x80U || kind==0x90U ||
+                    kind==0xA0U || kind==0xB0U);
+  const uint8_t function=first && dlc>=4U ? data[3] :
+                         (dlc>=2U ? data[1] : 0U);
+  if(mqbRecent.trace && (function==0x02U || function==0x03U ||
+                          function==0x10U ||
+                          (function>=0x2EU && function<=0x31U))) {
+    ++mqbRecent.rxPhoneRaw;
+    Serial.printf("[MQB RECENT RX] can=%08lX opcode=%02X fct=%02X dlc=%u (payload hidden)\n",
+                  (unsigned long)id,(unsigned)data[0],(unsigned)function,(unsigned)dlc);
+    if(function>=0x2EU && function<=0x31U) {
+      if(id==0x17332810UL) ++mqbRecent.rxHistoryOn10;
+      else ++mqbRecent.rxHistoryOn11;
+    }
+  }
+  if(dlc>=2U && (data[0]==0x4AU || data[0]==0x3AU) && data[1]==0x02U)
+    ++mqbRecent.rxBapConfig;
+  if(dlc>=3U && data[0]==0x4AU && data[1]==0x1AU) {
+    ++mqbRecent.dialRxResult;
+    mqbRecent.dialResult=data[2];
+    mqbRecent.dialPending=false;
+    Serial.printf("[MQB RECENT DIAL] DialNumber result=%u\n",(unsigned)data[2]);
+    if(data[2]!=0U) mqbPhoneCallMarkChanged();
+    return;
+  }
+  if(first) {
+    if(dlc<4U || data[2]!=0x4AU ||
+       !(data[3]==0x03U || data[3]==0x10U ||
+         (data[3]>=0x2EU && data[3]<=0x31U))) return;
+    MqbRecentTransfer &t=(data[3]==0x03U) ?
+         mqbRecentFunctionListTransfer :
+         (data[3]==0x10U ? mqbRecentMobileSupportTransfer : mqbRecentTransfer);
+    t.active=false;
+    const uint16_t total=(uint16_t)(((uint16_t)(data[0]&0x0FU)<<8U)|data[1]);
+    if(total==0U || total>sizeof(t.bytes) || (uint16_t)(dlc-4U)>total) {
+      ++mqbRecent.rxRejected;
+      return;
+    }
+    t.active=true; t.id=id; t.lastMs=now; t.total=total;
+    t.received=(uint16_t)(dlc-4U); t.family=kind;
+    t.function=data[3]; t.nextSeq=0;
+    memcpy(t.bytes,data+4U,t.received);
+    if(t.received==t.total) {
+      mqbRecentHandlePayload(t.function,t.bytes,t.total);
+      t.active=false;
+    }
+    return;
+  }
+  if(dlc>=3U && data[0]==0x7AU &&
+     (data[1]==0x03U || data[1]==0x10U ||
+      (data[1]>=0x2EU && data[1]<=0x31U))) {
+    Serial.printf("[MQB RECENT] BAP error fct=%02X code=%02X\n",
+        (unsigned)data[1],(unsigned)data[2]);
+    if(mqbRecent.scanning && mqbRecent.pending &&
+       mqbRecent.awaitedFn==data[1]) {
+      mqbRecent.pending=false;
+      ++mqbRecent.rxRejected;
+      mqbRecentTryNextStart();
+    }
+    return;
+  }
+  if(dlc>=2U && (data[0]==0x4AU || data[0]==0x3AU) &&
+     (data[1]==0x03U || data[1]==0x10U ||
+      (data[1]>=0x2EU && data[1]<=0x31U))) {
+    mqbRecentHandlePayload(data[1],data+2U,(uint16_t)(dlc-2U));
+    return;
+  }
+  // Segmented continuation frames (0xCn, 0xDn, 0xEn or 0xFn).
+  // Each known segmented function has a separate bounded reassembler.
+  MqbRecentTransfer *candidates[3]={&mqbRecentTransfer,
+      &mqbRecentFunctionListTransfer,&mqbRecentMobileSupportTransfer};
+  for(uint8_t i=0U;i<3U;i++) {
+    MqbRecentTransfer &t=*candidates[i];
+    if(!t.active || t.id!=id || now-t.lastMs>600U) continue;
+    const uint8_t expectedFamily=t.family==0x80U?0xC0U:
+                                 t.family==0x90U?0xD0U:
+                                 t.family==0xA0U?0xE0U:0xF0U;
+    if(kind!=expectedFamily || (data[0]&0x0FU)!=t.nextSeq) continue;
+    const uint16_t available=(uint16_t)(dlc-1U);
+    if(available>t.total-t.received) {
+      t.active=false;
+      ++mqbRecent.rxRejected;
+      return;
+    }
+    memcpy(t.bytes+t.received,data+1U,available);
+    t.received=(uint16_t)(t.received+available);
+    t.nextSeq=(uint8_t)((t.nextSeq+1U)&0x0FU);
+    t.lastMs=now;
+    if(t.received==t.total) {
+      mqbRecentHandlePayload(t.function,t.bytes,t.total);
+      t.active=false;
+    }
+    return;
+  }
+}
+static bool mqbRecentDialSelected() {
+  if(!mqbRecent.menu || !mqbRecent.enabled || mqbRecent.demo ||
+     !mqbPhoneLive.connected || mqbPhoneCalls.phase!=MQB_CALL_IDLE ||
+     mqbRecent.count==0U || mqbRecent.selected>=mqbRecent.count ||
+     mqbRecent.dialTxActive || mqbRecent.dialPending ||
+     mqbPhoneAccept.pending || mqbPhoneHangup.pending) return false;
+  const MqbRecentCall &entry=mqbRecent.entries[mqbRecent.selected];
+  const size_t size=strlen(entry.number);
+  if(size==0U || size>40U) {
+    Serial.println(F("[MQB RECENT DIAL] no valid stored number"));
+    return false;
+  }
+  for(size_t i=0;i<size;i++) {
+    const char c=entry.number[i];
+    if(!((c>='0'&&c<='9') || c=='+' || c==' ' || c=='(' ||
+         c==')' || c=='-' || c=='*' || c=='#')) {
+      Serial.println(F("[MQB RECENT DIAL] rejected unsupported number character"));
+      return false;
+    }
+  }
+  // DialNumber_StartResult: BAPString(number), BAPString(name).
+  // Sending an empty name is supported; number must be nonempty.
+  mqbRecent.dialPayload[0]=(uint8_t)size;
+  memcpy(mqbRecent.dialPayload+1U,entry.number,size);
+  mqbRecent.dialPayload[size+1U]=0U;
+  mqbRecent.dialLength=(uint16_t)(size+2U);
+  mqbRecent.dialOffset=0;
+  mqbRecent.dialSequence=0;
+  mqbRecent.dialTxActive=true;
+  mqbRecent.dialLastTxMs=0;
+  mqbRecent.dialRequestedMs=millis();
+  Serial.printf("[MQB RECENT DIAL] selected %s index=%u; sending BAP DialNumber 0x1A\n",
+     mqbRecentGroupName(entry.source),(unsigned)mqbRecent.selected);
+  return true;
+}
+
+static bool handlePqPhoneRecentKey(uint8_t keyCode, const uint8_t *frame) {
+  (void)frame;
+  // The PQ25 cluster reports focus=0 for both the confirmed overview and the
+  // confirmed recent-calls frame. Do not equate that value to a lost menu.
+  // A real FrameDataAck and completed bootstrap arm the Phone overview.
+  const bool overviewActive=pqPhoneCurrentPage==1U &&
+      pqPhoneDesiredFrame==1U &&
+      (pqPhoneLegacyFocusedD3Seen || pqPhoneOverviewFrame1Confirmed ||
+       (pqPhoneLegacyD5Seen && pqPhoneLegacyPlainFrameCompleted));
+  // This menu flag is set only by a real DOWN key or an explicit debug command.
+  // Do not permanently lock keys if the cluster temporarily stops sending D5.
+  const bool recentListActive=mqbRecent.menu && mqbRecent.listView &&
+      pqPhoneCurrentPage==2U;
+  if(!mqbRecent.enabled || !pqPhoneOemKeepaliveEnabled ||
+     !pqPhoneLegacyIconsEnabled || !(overviewActive || recentListActive)) {
+    if(mqbRecent.trace && (keyCode==0x22U || keyCode==0x23U)) {
+      static uint32_t lastIgnoredMs=0;
+      if(!lastIgnoredMs || millis()-lastIgnoredMs>1200UL) {
+        lastIgnoredMs=millis();
+        Serial.printf("[PQ RECENT KEY IGNORED] key=%02X page=%u desired=%u menu=%u focus=%u d5=%u plain=%u\n",
+          (unsigned)keyCode,(unsigned)pqPhoneCurrentPage,
+          (unsigned)pqPhoneDesiredFrame,(unsigned)mqbRecent.menu,
+          (unsigned)pqPhoneClusterFocusedFrame,(unsigned)pqPhoneLegacyD5Seen,
+          (unsigned)pqPhoneLegacyPlainFrameCompleted);
+      }
+    }
+    return false;
+  }
+  if(mqbPhoneCalls.phase!=MQB_CALL_IDLE || mqbPhoneCalls.demoActive) {
+    if(mqbRecent.menu) {
+      mqbRecent.menu=false;
+      if(mqbRecent.listView) pqPhoneRecentSwitchFrame(1U);
+      mqbPhoneCallMarkChanged();
+    }
+    return false;
+  }
+  if(keyCode==0x23U) {
+    if(!mqbRecent.menu) {
+      mqbRecent.menu=true;
+      mqbRecent.selected=0;
+      mqbRecent.listOperation=0U;
+      if(mqbRecent.listView) pqPhoneRecentSwitchFrame(2U);
+      if(!mqbRecent.scanning &&
+         (!mqbRecent.scanComplete ||
+          millis()-mqbRecent.lastScanMs>MQB_RECENT_REFRESH_INTERVAL_MS))
+        mqbRecentBeginScan();
+      Serial.println(F("[PQ RECENT] menu opened with DOWN"));
+    } else if(mqbRecent.count && mqbRecent.selected+1U<mqbRecent.count) {
+      ++mqbRecent.selected;
+      mqbRecent.listOperation=2U;
+      if(mqbRecent.listView) {
+        pqPhoneRecentScrollPending=true;
+        pqPhonePageRequested=true;
+        pqPhoneOemKeepaliveDue=millis()+10UL;
+        Serial.printf("[PQ RECENT KEY] DOWN selected=%u/%u clusterFocus=%u refresh=1\n",
+          (unsigned)mqbRecent.selected,(unsigned)mqbRecent.count,
+          (unsigned)pqPhoneClusterFocusedFrame);
+      }
+    }
+    mqbPhoneCallMarkChanged();
+    return true;
+  }
+  if(!mqbRecent.menu) return false;
+  if(keyCode==0x22U) {
+    if(mqbRecent.selected>0U) {
+      --mqbRecent.selected;
+      mqbRecent.listOperation=1U;
+      if(mqbRecent.listView) {
+        pqPhoneRecentScrollPending=true;
+        pqPhonePageRequested=true;
+        pqPhoneOemKeepaliveDue=millis()+10UL;
+        Serial.printf("[PQ RECENT KEY] UP selected=%u/%u clusterFocus=%u refresh=1\n",
+          (unsigned)mqbRecent.selected,(unsigned)mqbRecent.count,
+          (unsigned)pqPhoneClusterFocusedFrame);
+      }
+    } else {
+      // Golf 8 steering wheels do not have a dedicated Back button.
+      // UP at the first recent-call entry returns to the Phone overview.
+      // No BAP dial or call-control command is transmitted here.
+      mqbRecent.menu=false;
+      if(mqbRecent.listView) pqPhoneRecentSwitchFrame(1U);
+      Serial.println(F("[PQ RECENT] UP at first item: back to Phone status"));
+    }
+    mqbPhoneCallMarkChanged();
+    return true;
+  }
+  if(keyCode==0x29U) {
+    // Keep the dedicated Back key for compatible Polo/Golf 7 wheels.
+    mqbRecent.menu=false;
+    if(mqbRecent.listView) pqPhoneRecentSwitchFrame(1U);
+    mqbPhoneCallMarkChanged();
+    Serial.println(F("[PQ RECENT] back to Phone status"));
+    return true;
+  }
+  if(keyCode==0x28U) {
+    if(!mqbRecentDialSelected())
+      Serial.println(F("[PQ RECENT] OK ignored: no valid number / scan or dial pending"));
+    return true;
+  }
+  return false;
+}
+
+// Format a read-only Phone GetArray request on LSG 0x28.
+// A BAP array can require a start frame even with a four-byte payload.
+// The two modes have identical BAP headers/data; only transport framing differs.
+static uint8_t mqbRecentBuildGetArrayFrame(uint8_t function, uint8_t asgTaid,
+                                          uint8_t mode, uint8_t start,
+                                          uint8_t count, bool segmented,
+                                          uint8_t out[8]) {
+  if(!out) return 0;
+  memset(out,0,8);
+  if(segmented) {
+    out[0]=0x80U; // Segmented start, logical channel 0, payload length high nibble.
+    out[1]=0x04U; // The BAP payload is exactly four bytes.
+    out[2]=0x1AU; // BAP GetArray: operation 1, LSG 0x28.
+    out[3]=function;
+    out[4]=asgTaid;
+    out[5]=mode;
+    out[6]=start;
+    out[7]=count;
+    return 8U;
+  }
+  out[0]=0x1AU;
+  out[1]=function;
+  out[2]=asgTaid;
+  out[3]=mode;
+  out[4]=start;
+  out[5]=count;
+  return 6U;
+}
+
+static void updateMqbRecent() {
+  const uint32_t now=millis();
+  if(!mqbRecent.enabled) return;
+  if(!pqIgnitionState || !simulateGatewayEnabled) {
+    mqbRecent.menu=false; mqbRecent.scanning=false;
+    mqbRecent.pending=false; mqbRecent.scanComplete=false;
+    mqbRecent.dialTxActive=false; mqbRecent.dialPending=false;
+    mqbRecent.lastScanMs=0;
+    mqbRecentAutoConnectedAtMs=0;
+    return;
+  }
+  if(mqbRecent.menu && ((!mqbRecent.demo && !mqbPhoneLive.connected) ||
+                         mqbPhoneCalls.phase!=MQB_CALL_IDLE)) {
+    mqbRecent.menu=false;
+    if(mqbRecent.listView) pqPhoneRecentSwitchFrame(1U);
+    mqbPhoneCallMarkChanged();
+  }
+  if(mqbRecent.scanning && !mqbPhoneLive.connected) {
+    mqbRecent.scanning=false;mqbRecent.pending=false;
+    Serial.println(F("[MQB RECENT] scanning stopped: Bluetooth disconnected"));
+  }
+  if(!mqbPhoneLive.connected) mqbRecentAutoConnectedAtMs=0;
+  else if(!mqbRecentAutoConnectedAtMs) mqbRecentAutoConnectedAtMs=now;
+  // Once 5F reports a connected phone, fetch the ten newest calls automatically.
+  // Entering the menu may also refresh stale results without Serial commands.
+  if(mqbRecentAutoConnectedAtMs && !mqbRecent.demo &&
+     !mqbRecent.scanning && !mqbRecent.scanComplete &&
+     !mqbRecent.lastScanMs && !mqbRecent.dialTxActive &&
+     !mqbRecent.dialPending && mqbPhoneCalls.phase==MQB_CALL_IDLE &&
+     canReady && now-mqbRecentAutoConnectedAtMs>=MQB_RECENT_AUTO_START_DELAY_MS) {
+    Serial.println(F("[MQB RECENT AUTO] Connected phone detected; starting GetArray"));
+    mqbRecentBeginScan();
+  }
+  if(mqbRecent.scanning && mqbRecent.pending &&
+     now-mqbRecent.lastRequestMs>MQB_RECENT_REPLY_TIMEOUT_MS) {
+    ++mqbRecent.rxTimeout;
+    mqbRecent.pending=false;
+    Serial.printf("[MQB RECENT] timeout fct=%02X group=%s offset=%u variant=%u\n",
+       (unsigned)mqbRecent.awaitedFn,mqbRecentScanName(mqbRecent.category),
+       (unsigned)mqbRecent.offset,(unsigned)mqbRecent.requestVariant);
+    if(mqbRecent.offset==0U && mqbRecent.requestVariant<3U) {
+      ++mqbRecent.requestVariant;
+    } else {
+      ++mqbRecent.scanNoResponse;
+      mqbRecentNextCategory();
+    }
+  }
+  if(mqbRecent.scanning && !mqbRecent.pending &&
+     mqbRecent.category<MQB_RECENT_GROUPS && pqIgnitionState && simulateGatewayEnabled &&
+     canReady && !mqbRecent.dialTxActive &&
+     (mqbRecent.functionListValid || !mqbRecent.functionListProbeMs ||
+      now-mqbRecent.functionListProbeMs>=800UL) &&
+     (!mqbRecent.lastRequestMs || now-mqbRecent.lastRequestMs>=180UL)) {
+    ++mqbRecent.taid;
+    if((mqbRecent.taid&0x0FU)==0U) ++mqbRecent.taid;
+    const uint8_t fn=mqbRecentScanFunction(mqbRecent.category);
+    const uint8_t count=(uint8_t)((MQB_RECENT_GROUP_LIMIT-mqbRecent.offset)<MQB_RECENT_FETCH_WINDOW ?
+         (MQB_RECENT_GROUP_LIMIT-mqbRecent.offset):MQB_RECENT_FETCH_WINDOW);
+    const uint8_t asgTaid=(uint8_t)(0x10U|(mqbRecent.taid&0x0FU));
+    // VW ArrayUtils: start=0 is the list's first element, not record ID 0.
+    // The FSG returns actual position IDs with transmitPos=1 (mode bit 6).
+    // Continue by asking for the successor of the last real position ID.
+    const bool nextPage=mqbRecent.offset>0U;
+    const uint8_t mode=nextPage ? 0x10U :
+         (mqbRecent.requestVariant==2U ? 0x10U :
+          (mqbRecent.requestVariant==3U ? 0x30U : 0x00U));
+    const uint8_t start=nextPage ? mqbRecent.cursorPos :
+         (mqbRecent.requestVariant==1U ? 1U : 0U);
+    mqbRecent.lastRequestMode=mode;
+    mqbRecent.lastRequestStart=start;
+    uint8_t request[8]={};
+    const uint8_t requestLength=mqbRecentBuildGetArrayFrame(
+        fn,asgTaid,mode,start,count,mqbRecent.segmentedGetArray,request);
+    mqbRecent.lastRequestMs=now;
+    const uint32_t historyCanId=mqbRecent.historyAsgChannel ?
+        0x17332801UL : 0x17332800UL;
+    if(sendRawCan(historyCanId,true,requestLength,request)) {
+      mqbRecent.pending=true;
+      mqbRecent.awaitedFn=fn;
+      mqbRecent.awaitedTaid=(uint8_t)(mqbRecent.taid&0x0FU);
+      ++mqbRecent.txRequests;
+      if(mqbRecent.trace) {
+        Serial.printf("[MQB RECENT] GetArray can=%08lX transport=%s fn=%02X asg_taid=%02X mode=%02X startId=%u count=%u variant=%u offset=%u fnListKnown=%u mobileKnown=%u mobileAllows=%u\n",
+           (unsigned long)historyCanId,mqbRecent.segmentedGetArray?"segmented":"single",
+           (unsigned)fn,(unsigned)asgTaid,(unsigned)mode,
+           (unsigned)start,(unsigned)count,(unsigned)mqbRecent.requestVariant,
+           (unsigned)mqbRecent.offset,(unsigned)mqbRecent.functionListValid,
+           (unsigned)mqbRecent.mobileServiceValid,
+           (unsigned)mqbRecentMobileSupported(fn));
+        Serial.print(F("[MQB RECENT TX] data="));
+        for(uint8_t i=0U;i<requestLength;i++)
+          Serial.printf("%02X%s",(unsigned)request[i],i+1U<requestLength?" ":"\n");
+      }
+    } else {
+      ++mqbRecent.txErrors;
+      mqbRecentNextCategory();
+    }
+  }
+  if(mqbRecent.dialTxActive) {
+    if(mqbRecent.dialLastTxMs && now-mqbRecent.dialLastTxMs<20UL) return;
+    uint8_t frame[8]={};
+    uint8_t dlc=0;
+    if(mqbRecent.dialOffset==0U) {
+      frame[0]=(uint8_t)(0x80U|((mqbRecent.dialLength>>8U)&0x0FU));
+      frame[1]=(uint8_t)mqbRecent.dialLength;
+      frame[2]=0x2A;frame[3]=0x1A;
+      const uint8_t n=mqbRecent.dialLength<4U ? mqbRecent.dialLength:4U;
+      memcpy(frame+4U,mqbRecent.dialPayload,n);
+      dlc=(uint8_t)(4U+n);
+      mqbRecent.dialOffset=n;
+    } else {
+      frame[0]=(uint8_t)(0xC0U|(mqbRecent.dialSequence&0x0FU));
+      const uint16_t remaining=(uint16_t)(mqbRecent.dialLength-mqbRecent.dialOffset);
+      const uint8_t n=(uint8_t)(remaining<7U?remaining:7U);
+      memcpy(frame+1U,mqbRecent.dialPayload+mqbRecent.dialOffset,n);
+      dlc=(uint8_t)(1U+n);
+      mqbRecent.dialOffset=(uint16_t)(mqbRecent.dialOffset+n);
+      ++mqbRecent.dialSequence;
+    }
+    if(!sendRawCan(0x17332800UL,true,dlc,frame)) {
+      ++mqbRecent.txErrors;
+      mqbRecent.dialTxActive=false;
+      mqbRecent.dialPending=false;
+      Serial.println(F("[MQB RECENT DIAL] CAN TX failed; no automatic retry"));
+    } else {
+      ++mqbRecent.dialTxCount;
+      mqbRecent.dialLastTxMs=now;
+      if(mqbRecent.dialOffset==mqbRecent.dialLength) {
+        mqbRecent.dialTxActive=false;
+        mqbRecent.dialPending=true;
+        Serial.println(F("[MQB RECENT DIAL] segmented StartResult sent, awaiting MIB2 result"));
+      }
+    }
+  }
+  if(mqbRecent.dialPending && now-mqbRecent.dialRequestedMs>8500UL) {
+    mqbRecent.dialPending=false;
+    Serial.println(F("[MQB RECENT DIAL] no MIB2 result within timeout"));
+  }
+}
+
+static void handlePqPhoneAcceptButton(uint8_t keyCode, const uint8_t *frame) {
+  if(keyCode != 0x28U || !frame) return;
+  Serial.printf("[PQ PHONE KEY] OK on 0x5C1 raw=%02X %02X %02X %02X phase=%s\n",
+                frame[0],frame[1],frame[2],frame[3],
+                mqbPhoneCallPhaseText(mqbPhoneCalls.phase));
+  if(mqbPhoneCalls.phase == MQB_CALL_INCOMING) {
+    ++mqbPhoneAccept.keyCount;
+    mqbPhoneAcceptIncomingCall("PQ-OK");
+  } else if(mqbPhoneCalls.phase == MQB_CALL_ACTIVE ||
+            mqbPhoneCalls.phase == MQB_CALL_HELD ||
+            mqbPhoneCalls.phase == MQB_CALL_OUTGOING) {
+    ++mqbPhoneHangup.keyCount;
+    mqbPhoneHangupCurrentCall("PQ-OK");
+  }
+}
+
+static uint8_t mqbPhoneBatteryBars(uint8_t raw) {
+  if(raw <= 19) return 0;
+  if(raw <= 39) return 1;
+  if(raw <= 59) return 2;
+  if(raw <= 79) return 3;
+  return 4;
+}
+
+static uint8_t mqbPhoneSignalBars(uint8_t quality) {
+  // MIB2 maps 0..5 network bars to BAP 0,20,40,60,80,100.
+  const uint8_t bars = (uint8_t)((quality + 10U) / 20U);
+  return bars > 5U ? 5U : bars;
+}
+
+static void mqbPhoneFinishName() {
+  if(!mqbPhoneNameTransfer.active ||
+     mqbPhoneNameTransfer.received != mqbPhoneNameTransfer.total) return;
+  const uint16_t length = mqbPhoneNameTransfer.total;
+  const uint8_t *raw = mqbPhoneNameTransfer.bytes;
+  // ActiveUser_Status is one length-prefixed BAPString.
+  if(length >= 2U && raw[0] >= 2U &&
+     (uint16_t)raw[0] <= length - 1U && raw[0] < sizeof(mqbPhoneLive.deviceName)) {
+    char name[sizeof(mqbPhoneLive.deviceName)] = {};
+    bool valid = true;
+    for(uint8_t i=0; i<raw[0]; ++i) {
+      if(raw[i+1U] < 0x20 || raw[i+1U] > 0x7E) {
+        valid = false;
+        break;
+      }
+      name[i] = (char)raw[i+1U];
+    }
+    if(valid && (!mqbPhoneLive.nameKnown ||
+                 strcmp(mqbPhoneLive.deviceName, name) != 0)) {
+      strncpy(mqbPhoneLive.deviceName, name, sizeof(mqbPhoneLive.deviceName)-1U);
+      mqbPhoneLive.nameKnown = true;
+      mqbPhoneMarkChanged();
+      Serial.printf("[MQB PHONE LIVE] connected device: %s\n", mqbPhoneLive.deviceName);
+    }
+    if(!valid) ++mqbPhoneLive.rxNameRejected;
+    ++mqbPhoneLive.rxName;
+  } else {
+    ++mqbPhoneLive.rxNameRejected;
+    if(mqbPhoneLiveTraceEnabled)
+      Serial.printf("[MQB PHONE NAME] invalid BAPString total=%u first=%02X\n",
+                    (unsigned)length, (unsigned)raw[0]);
+  }
+  mqbPhoneNameTransfer.active = false;
+}
+
+static void decodeMqbPhoneLive(unsigned long id, byte dlc, const byte *data) {
+  if(!data || !dlc || (id != 0x17332810UL && id != 0x17332811UL)) return;
+  mqbPhoneCallDecode(id, dlc, data);
+  mqbRecentDecode(id, dlc, data);
+  const uint32_t now = millis();
+  // BAP 0x1E Result: confirms the MIB processed AcceptCall, but the
+  // actual call is only considered answered once CallState becomes ACTIVE.
+  if(dlc >= 3U && data[0] == 0x4A && data[1] == 0x1EU) {
+    ++mqbPhoneAccept.rxResults;
+    mqbPhoneAccept.lastResult = data[2];
+    mqbPhoneAccept.pending = false;
+    Serial.printf("[MQB PHONE ACCEPT] result=%u (%s)\n",(unsigned)data[2],
+                  data[2]==0U ? "successful" : "not-successful");
+  }
+  if(dlc >= 3U && data[0] == 0x4A && data[1] == 0x1DU) {
+    ++mqbPhoneHangup.rxResults;
+    mqbPhoneHangup.lastResult = data[2];
+    mqbPhoneHangup.pending = false;
+    mqbPhoneHangup.pendingCallId = 0xFF;
+    Serial.printf("[MQB PHONE HANGUP] result=%u (%s); verify CallState for actual disconnect\n",
+                  (unsigned)data[2],data[2]==0U ? "successful" : "not-successful");
+  }
+  // 4A = Status. Ignore requests and other BAP opcodes.
+  if(dlc >= 3U && data[0] == 0x4A) {
+    const uint8_t function = data[1];
+    if(function == 0x0E && dlc >= 4U) {
+      const uint8_t type = data[dlc-1U];
+      const bool connected = type > 1U && type < 0xFEU;
+      ++mqbPhoneLive.rxSetup;
+      if(!mqbPhoneLive.setupSeen || mqbPhoneLive.connectionType != type) {
+        mqbPhoneLive.setupSeen = true;
+        mqbPhoneLive.connectionType = type;
+        mqbPhoneLive.connected = connected;
+        if(!connected) {
+          mqbPhoneLive.batteryKnown = false;
+          mqbPhoneLive.signalKnown = false;
+          mqbPhoneLive.nameKnown = false;
+          mqbPhoneLive.deviceName[0] = '\0';
+          resetMqbPhoneCalls();
+          mqbRecentReset(true); // Drop private call history on disconnect.
+        }
+        mqbPhoneMarkChanged();
+        Serial.printf("[MQB PHONE LIVE] setup=0x%02X deviceAvailable=%u\n",
+                      (unsigned)type, (unsigned)connected);
+      }
+    } else if(function == 0x15 && dlc >= 3U) {
+      const uint8_t quality = data[2];
+      const bool known = quality <= 100U;
+      const uint8_t bars = known ? mqbPhoneSignalBars(quality) : 0U;
+      ++mqbPhoneLive.rxSignal;
+      if(mqbPhoneLive.signalKnown != known ||
+         mqbPhoneLive.signalRaw != quality ||
+         (known && mqbPhoneLive.signalBars != bars)) {
+        mqbPhoneLive.signalKnown = known;
+        mqbPhoneLive.signalRaw = quality;
+        mqbPhoneLive.signalBars = bars;
+        mqbPhoneMarkChanged();
+        Serial.printf("[MQB PHONE LIVE] signal raw=%u bars=%u known=%u\n",
+                      (unsigned)quality,(unsigned)bars,(unsigned)known);
+      }
+    } else if(function == 0x2B && dlc >= 7U) {
+      const uint8_t level = data[2];
+      // 0xFE = connected device did not report level, 0xFF = no device.
+      const bool known = level <= 100U;
+      const uint8_t bars = known ? mqbPhoneBatteryBars(level) : 0U;
+      const bool critical = (data[6] & 0x01U) != 0U;
+      ++mqbPhoneLive.rxBattery;
+      if(mqbPhoneLive.batteryKnown != known ||
+         mqbPhoneLive.batteryRaw != level ||
+         (known && mqbPhoneLive.batteryBars != bars) ||
+         mqbPhoneLive.batteryCritical != critical) {
+        mqbPhoneLive.batteryKnown = known;
+        mqbPhoneLive.batteryRaw = level;
+        mqbPhoneLive.batteryBars = bars;
+        mqbPhoneLive.batteryCritical = critical;
+        mqbPhoneMarkChanged();
+        Serial.printf("[MQB PHONE LIVE] battery raw=%02X bars=%u critical=%u known=%u\n",
+                      (unsigned)level,(unsigned)bars,(unsigned)critical,(unsigned)known);
+      }
+    }
+  }
+  // Some devices provide a short, unsegmented ActiveUser property.
+  if(dlc >= 3U && data[0] == 0x4A && data[1] == 0x11) {
+    const uint8_t length = data[2];
+    if(length > 0U && length <= 5U && dlc >= (uint8_t)(3U + length)) {
+      bool valid = true;
+      for(uint8_t i=0; i<length; ++i)
+        if(data[i+3U] < 0x20U || data[i+3U] > 0x7EU) valid = false;
+      if(valid) {
+        char name[sizeof(mqbPhoneLive.deviceName)] = {};
+        memcpy(name, data+3U, length);
+        ++mqbPhoneLive.rxName;
+        if(!mqbPhoneLive.nameKnown || strcmp(mqbPhoneLive.deviceName,name) != 0) {
+          strncpy(mqbPhoneLive.deviceName,name,sizeof(mqbPhoneLive.deviceName)-1U);
+          mqbPhoneLive.nameKnown = true;
+          mqbPhoneMarkChanged();
+          Serial.printf("[MQB PHONE LIVE] connected device: %s\n", mqbPhoneLive.deviceName);
+        }
+      } else ++mqbPhoneLive.rxNameRejected;
+    }
+    return;
+  }
+  // ActiveUser BAPString has THREE observed segmented forms:
+  // 80 len 4A 11 ... + C0.. (older Galaxy A51 bench capture),
+  // 90 len 4A 11 ... + D0.., B0 len 4A 11 ... + F0...
+  // The earlier decoder missed 80/C0 and therefore never saw these names.
+  if(dlc >= 4U && data[2] == 0x4A && data[3] == 0x11 &&
+     ((data[0] & 0xF0U) == 0x80U || (data[0] & 0xF0U) == 0x90U ||
+      (data[0] & 0xF0U) == 0xB0U)) {
+    const uint16_t total = (uint16_t)(((data[0] & 0x0FU) << 8U) | data[1]);
+    mqbPhoneNameTransfer.active = false;
+    ++mqbPhoneLive.rxNameStarts;
+    if(!total || total > sizeof(mqbPhoneNameTransfer.bytes)) {
+      ++mqbPhoneLive.rxNameRejected;
+      return;
+    }
+    mqbPhoneNameTransfer.active = true;
+    mqbPhoneNameTransfer.canId = id;
+    mqbPhoneNameTransfer.total = total;
+    mqbPhoneNameTransfer.received = 0;
+    mqbPhoneNameTransfer.continuationFamily =
+        (data[0] & 0xF0U) == 0xB0U ? 0xF0U :
+        ((data[0] & 0xF0U) == 0x90U ? 0xD0U : 0xC0U);
+    mqbPhoneNameTransfer.nextSequence = 0;
+    mqbPhoneNameTransfer.lastFrameMs = now;
+    if(mqbPhoneLiveTraceEnabled)
+      Serial.printf("[MQB PHONE NAME] start id=%08lX total=%u family=%02X\n",
+                    id, (unsigned)total, (unsigned)mqbPhoneNameTransfer.continuationFamily);
+    const uint8_t available = (uint8_t)(dlc - 4U);
+    const uint8_t part = available < total ? available : (uint8_t)total;
+    memcpy(mqbPhoneNameTransfer.bytes, data + 4U, part);
+    mqbPhoneNameTransfer.received = part;
+    if(mqbPhoneNameTransfer.received == total) mqbPhoneFinishName();
+    return;
+  }
+  if(mqbPhoneNameTransfer.active && id == mqbPhoneNameTransfer.canId) {
+    if(now - mqbPhoneNameTransfer.lastFrameMs > MQB_PHONE_NAME_TIMEOUT_MS) {
+      mqbPhoneNameTransfer.active = false;
+      ++mqbPhoneLive.rxNameRejected;
+      return;
+    }
+    const uint8_t family = data[0] & 0xF0U;
+    const uint8_t seq = data[0] & 0x0FU;
+    if(family == mqbPhoneNameTransfer.continuationFamily &&
+       seq == mqbPhoneNameTransfer.nextSequence) {
+      const uint16_t remaining = mqbPhoneNameTransfer.total - mqbPhoneNameTransfer.received;
+      const uint8_t part = (uint8_t)((dlc-1U) < remaining ? (dlc-1U) : remaining);
+      memcpy(mqbPhoneNameTransfer.bytes+mqbPhoneNameTransfer.received, data+1U, part);
+      mqbPhoneNameTransfer.received += part;
+      mqbPhoneNameTransfer.lastFrameMs = now;
+      mqbPhoneNameTransfer.nextSequence = (uint8_t)((seq+1U)&0x0FU);
+      if(mqbPhoneNameTransfer.received == mqbPhoneNameTransfer.total) mqbPhoneFinishName();
+    }
+  }
+}
+
+static void updateMqbPhoneToPq() {
+  if(!mqbPhoneLiveEnabled || !mqbPhoneLive.dirty ||
+     !pqIgnitionState || !simulateGatewayEnabled ||
+     !pqPhoneOemKeepaliveEnabled || pqPhoneOemUiV2Enabled ||
+     !pqPhoneLegacyIconsEnabled || !pqPhoneLegacyPlainFrameCompleted ||
+     (!pqPhoneLegacyD5Seen && !pqPhoneLegacyFocusedD3Seen) ||
+     pqPhoneOemMenuActive || pqPhoneTransferActive ||
+     pqPhonePageTransferActive || pqPhoneOemSegmentPending ||
+     pqPhonePageRequested) return;
+  const uint32_t now = millis();
+  const uint32_t settleMs = mqbPhoneCalls.urgent ? 100UL : MQB_PHONE_REFRESH_SETTLE_MS;
+  const uint32_t minimumMs = mqbPhoneCalls.urgent ? 250UL : MQB_PHONE_REFRESH_MIN_MS;
+  if(now-mqbPhoneLive.changedMs < settleMs) return;
+  if(mqbPhoneLive.lastRefreshMs && now-mqbPhoneLive.lastRefreshMs < minimumMs) return;
+  pqPhoneLegacyRequestRefresh();
+  mqbPhoneLive.dirty = false;
+  mqbPhoneCalls.urgent = false;
+  mqbPhoneLive.lastRefreshMs = now;
+  ++mqbPhoneLiveRefreshes;
+  Serial.printf("[MQB->PQ PHONE] queued legacy Frame 1 refresh=%lu connected=%u battery=%u signal=%u name=%u\n",
+               (unsigned long)mqbPhoneLiveRefreshes,(unsigned)mqbPhoneLive.connected,
+               (unsigned)mqbPhoneLive.batteryBars,(unsigned)mqbPhoneLive.signalBars,
+               (unsigned)mqbPhoneLive.nameKnown);
+}
+
+
+static bool pqPhoneLegacyAppendByte(uint8_t byteValue) {
+  if(pqPhoneLegacyIconPayloadLength >= sizeof(pqPhoneLegacyIconPayload)) return false;
+  pqPhoneLegacyIconPayload[pqPhoneLegacyIconPayloadLength++] = byteValue;
+  return true;
+}
+
+static bool pqPhoneLegacyAppendListCell(uint8_t position, const char *label, uint8_t attributes) {
+  if(!label) label="";
+  size_t len=strlen(label);
+  if(len>18U) len=18U;
+  if((size_t)pqPhoneLegacyIconPayloadLength+4U+len>sizeof(pqPhoneLegacyIconPayload)) return false;
+  pqPhoneLegacyAppendByte(position);
+  pqPhoneLegacyAppendByte(position==0U ? 0x00U : 0x04U);  // title or menu item
+  pqPhoneLegacyAppendByte(attributes);
+  pqPhoneLegacyAppendByte((uint8_t)len);
+  for(size_t i=0;i<len;i++) pqPhoneLegacyAppendByte((uint8_t)label[i]);
+  return true;
+}
+
+static bool pqPhoneLegacyBuildRecentList() {
+  pqPhoneLegacyIconPayloadLength=0;
+  // FrameData positions are absolute item IDs. The older code always sent
+  // listTop=0 and reused cells 1..3, so the cluster had no real scroll window.
+  const uint8_t first=(mqbRecent.selected>=3U ?
+      (uint8_t)(mqbRecent.selected-2U):0U);
+  const uint8_t topPos=(uint8_t)(first+1U);
+  const uint8_t arrayStart=first==0U ? 0U : topPos;
+  const uint8_t elements=first==0U ? 4U : 3U;
+  const uint8_t operation=mqbRecent.listOperation;
+  const uint8_t header[]={0x02,topPos,operation,0x47,arrayStart,elements};
+  for(uint8_t v:header) pqPhoneLegacyAppendByte(v);
+  mqbRecent.listOperation=0U;
+  char heading[24]={};
+  if(first==0U) {
+    if(mqbRecent.scanning) snprintf(heading,sizeof(heading),"Recent calls ...");
+    else snprintf(heading,sizeof(heading),"Recent calls (%u)",(unsigned)mqbRecent.count);
+    if(!pqPhoneLegacyAppendListCell(0U,heading,0x80U)) return false;
+  }
+  for(uint8_t line=0;line<3U;++line) {
+    const uint8_t index=(uint8_t)(first+line);
+    const bool highlight=index==mqbRecent.selected;
+    char label[32]={};
+    if(index<mqbRecent.count) {
+      const MqbRecentCall &call=mqbRecent.entries[index];
+      const char *name=call.name[0] ? call.name : call.number;
+      if(!name[0]) name="Unknown caller";
+      // Only printable labels, no Bluetooth, battery or signal icons.
+      const char kind=call.source==0U?'M':call.source==1U?'R':
+                      call.source==2U?'D':'C';
+      snprintf(label,sizeof(label),"%c %.17s",kind,name);
+    } else if(index==0U && mqbRecent.count==0U) {
+      const char *state=mqbRecent.scanning ? "Loading..." :
+          ((mqbRecent.scanComplete && mqbRecent.scanNoResponse>=3U) ?
+           "MIB no response" : "No recent calls");
+      strncpy(label,state,sizeof(label)-1U);
+    }
+    const uint8_t pos=(uint8_t)(index+1U);
+    if(!pqPhoneLegacyAppendListCell(pos,label,
+        label[0] ? (highlight ? 0x82U : 0x81U) : 0x00U)) return false;
+  }
+  if(mqbRecent.trace) {
+    static uint32_t lastMs=0;
+    static uint8_t lastSelection=0xFFU;
+    static uint8_t lastCount=0xFFU;
+    const uint32_t now=millis();
+    if(now-lastMs>=2500UL || lastSelection!=mqbRecent.selected ||
+       lastCount!=mqbRecent.count || operation) {
+      lastMs=now;
+      lastSelection=mqbRecent.selected;
+      lastCount=mqbRecent.count;
+      Serial.printf("[PQ RECENT LIST] frame=2 selected=%u total=%u topPos=%u arrayStart=%u op=%u bytes=%u icon-free=1 focus=%u\n",
+        (unsigned)mqbRecent.selected,(unsigned)mqbRecent.count,
+        (unsigned)topPos,(unsigned)arrayStart,(unsigned)operation,
+        (unsigned)pqPhoneLegacyIconPayloadLength,
+        (unsigned)pqPhoneClusterFocusedFrame);
+    }
+  }
+  return true;
+}
+
+static bool pqPhoneLegacyAppendCell(uint8_t position, const uint8_t *value, uint8_t length) {
+  if((size_t)pqPhoneLegacyIconPayloadLength + 4U + length > sizeof(pqPhoneLegacyIconPayload)) return false;
+  pqPhoneLegacyAppendByte(position);
+  pqPhoneLegacyAppendByte(0x00);
+  pqPhoneLegacyAppendByte(0x80);
+  pqPhoneLegacyAppendByte(length);
+  if(length > 0) {
+    memcpy(pqPhoneLegacyIconPayload + pqPhoneLegacyIconPayloadLength, value, length);
+    pqPhoneLegacyIconPayloadLength += length;
+  }
+  return true;
+}
+
+static bool pqPhoneLegacyBuildIconPayload() {
+  if(mqbRecent.enabled && mqbRecent.menu && mqbRecent.listView &&
+     mqbPhoneCalls.phase==MQB_CALL_IDLE)
+    return pqPhoneLegacyBuildRecentList();
+  pqPhoneLegacyIconPayloadLength = 0;
+  const uint8_t header[] = {0x01, 0x00, 0x00, 0x47, 0x00, 0x04};
+  for(uint8_t byteValue : header) pqPhoneLegacyAppendByte(byteValue);
+  static const uint8_t startupTitle[] = "VAGbit Bridge";
+  static const uint8_t liveTitle[] = "Telephone";
+  static const uint8_t standby[] = "Phone standby";
+  static const uint8_t connectedText[] = "Connected";
+  static const uint8_t disconnectedText[] = "Disconnected";
+  const bool live = mqbPhoneLiveEnabled && mqbPhoneLive.setupSeen;
+  const bool connected = live && mqbPhoneLive.connected;
+  const uint8_t *title = live ? liveTitle : startupTitle;
+  uint8_t titleLength = live ? (sizeof(liveTitle) - 1U) : (sizeof(startupTitle) - 1U);
+  if(connected && mqbPhoneLiveNamesEnabled && mqbPhoneLive.nameKnown) {
+    title = (const uint8_t *)mqbPhoneLive.deviceName;
+    const size_t length = strlen(mqbPhoneLive.deviceName);
+    titleLength = (uint8_t)(length > 13U ? 13U : length);
+  }
+  const uint8_t *message = standby;
+  uint8_t messageLength = sizeof(standby) - 1U;
+  if(live) {
+    if(connected) {
+      message = connectedText;
+      messageLength = sizeof(connectedText) - 1U;
+    } else {
+      message = disconnectedText;
+      messageLength = sizeof(disconnectedText) - 1U;
+    }
+  }
+  if(mqbRecent.enabled && mqbRecent.menu && mqbPhoneCalls.phase == MQB_CALL_IDLE) {
+    static char recentHeader[16];
+    const char *recentLabel="Loading calls";
+    if(mqbRecent.count > 0) {
+      const MqbRecentCall &entry=mqbRecent.entries[mqbRecent.selected];
+      recentLabel=entry.name[0] ? entry.name : entry.number;
+      if(!recentLabel[0]) recentLabel="No number";
+      snprintf(recentHeader,sizeof(recentHeader),"%s %u/%u",
+               entry.source==0U?"Missed":entry.source==1U?"Recv":"Dialed",
+               (unsigned)(mqbRecent.selected+1U),(unsigned)mqbRecent.count);
+    } else {
+      snprintf(recentHeader,sizeof(recentHeader),"Recent calls");
+      if(mqbRecent.scanComplete)
+        recentLabel=mqbRecent.scanNoResponse>=3U ? "MIB no response" : "No recent calls";
+      else if(!mqbRecent.scanning) recentLabel="Not available";
+    }
+    title=(const uint8_t *)recentHeader;
+    titleLength=(uint8_t)strlen(recentHeader);
+    message=(const uint8_t *)recentLabel;
+    messageLength=(uint8_t)(strlen(recentLabel)>20U ? 20U : strlen(recentLabel));
+  }
+  // Once the original Phone page is established, show caller identity in
+  // the existing two text cells without changing LSG/FrameData transport.
+  if(mqbPhoneLiveEnabled && mqbPhoneCallsEnabled &&
+     mqbPhoneCalls.phase != MQB_CALL_IDLE) {
+    const uint8_t slot = mqbPhoneCalls.slot;
+    const char *callTitle = nullptr;
+    if(slot < 7U) {
+      if(mqbPhoneCalls.slots[slot].name[0]) callTitle = mqbPhoneCalls.slots[slot].name;
+      else if(mqbPhoneCalls.slots[slot].number[0]) callTitle = mqbPhoneCalls.slots[slot].number;
+    }
+    if(!callTitle) {
+      callTitle = mqbPhoneCalls.phase == MQB_CALL_INCOMING ? "Unknown" :
+                  (mqbPhoneCalls.phase == MQB_CALL_OUTGOING ? "Outgoing call" : "Phone call");
+    }
+    title = (const uint8_t *)callTitle;
+    const size_t callTitleLength = strlen(callTitle);
+    titleLength = (uint8_t)(callTitleLength > 13U ? 13U : callTitleLength);
+    message = (const uint8_t *)mqbPhoneCallPhaseText(mqbPhoneCalls.phase);
+    messageLength = (uint8_t)strlen((const char *)message);
+  }
+  // The local monotonic timer is authoritative until the 0x18 BAP
+  // timestamp units have been correlated with real TechniSat captures.
+  char durationLabel[16] = {};
+  if(mqbPhoneLiveEnabled && mqbPhoneCallsEnabled &&
+     (mqbPhoneCalls.phase == MQB_CALL_ACTIVE || mqbPhoneCalls.phase == MQB_CALL_HELD)) {
+    const uint32_t elapsed = mqbPhoneCalls.activeSinceMs ?
+          ((uint32_t)(millis()-mqbPhoneCalls.activeSinceMs)/1000UL) : 0U;
+    const unsigned long minutes = elapsed/60UL;
+    const unsigned long seconds = elapsed%60UL;
+    if(minutes <= 99UL)
+      snprintf(durationLabel,sizeof(durationLabel),"%s %02lu:%02lu",
+               mqbPhoneCalls.phase == MQB_CALL_HELD ? "Hold" : "Call", minutes,seconds);
+    else
+      snprintf(durationLabel,sizeof(durationLabel),"%s %luh%02lum",
+               mqbPhoneCalls.phase == MQB_CALL_HELD ? "Hold" : "Call",
+               minutes/60UL,(minutes%60UL));
+    message = (const uint8_t *)durationLabel;
+    messageLength = (uint8_t)strlen(durationLabel);
+  }
+  if(!pqPhoneLegacyAppendCell(0, title, titleLength)) return false;
+  if(!pqPhoneLegacyAppendCell(1, message, messageLength)) return false;
+
+  // When MQB setup is known, never display fabricated battery/network bars.
+  // Until then retain v0.5.9.49's reversible static test glyphs.
+  uint8_t status[7] = {};
+  uint8_t statusLength = 0;
+  if(!live || (connected && mqbPhoneLive.batteryKnown)) {
+    const uint8_t level = live ? mqbPhoneLive.batteryBars : pqPhoneOemUiBatteryBars;
+    const uint8_t battery = level <= 4U ? level : 0U;
+    status[statusLength++] = 0xEF;
+    status[statusLength++] = 0xB0;
+    status[statusLength++] = (uint8_t)(0x84 - battery);
+  }
+  if(pqPhoneOemUiBtIconEnabled && (!live || connected)) {
+    if(statusLength) status[statusLength++] = 0x20;
+    status[statusLength++] = 0xEF;
+    status[statusLength++] = 0x9F;
+    status[statusLength++] = 0xBE;
+  }
+  if(!pqPhoneLegacyAppendCell(2, status, statusLength)) return false;
+
+  uint8_t signal[15];
+  const bool signalAvailable = !live || (connected && mqbPhoneLive.signalKnown);
+  const uint8_t filled = live ? mqbPhoneLive.signalBars : pqPhoneOemUiSignalBars;
+  if(signalAvailable) {
+    for(uint8_t i = 0; i < 5; ++i) {
+      signal[3U * i] = 0xEF;
+      signal[3U * i + 1U] = 0xA0;
+      signal[3U * i + 2U] = (uint8_t)((i < filled ? 0x83 : 0x88) + i);
+    }
+  }
+  return pqPhoneLegacyAppendCell(3, signal, signalAvailable ? sizeof(signal) : 0U);
+}
+
+static uint8_t pqPhoneLegacyIconSegmentCount() {
+  if(pqPhoneLegacyIconPayloadLength <= 4U) return 1;
+  return (uint8_t)(1U + (pqPhoneLegacyIconPayloadLength - 4U + 6U) / 7U);
+}
+
+static bool pqPhoneLegacyGetIconSegment(uint8_t index, uint8_t *frame, uint8_t &dlc) {
+  if(!frame || !pqPhoneLegacyIconPayloadLength) return false;
+  if(index == 0) {
+    const uint8_t firstLength = pqPhoneLegacyIconPayloadLength < 4U ? pqPhoneLegacyIconPayloadLength : 4U;
+    frame[0] = (uint8_t)(0x90 | ((pqPhoneLegacyIconPayloadLength >> 8) & 0x0F));
+    frame[1] = pqPhoneLegacyIconPayloadLength;
+    frame[2] = 0x4A;
+    frame[3] = 0xD4;
+    memcpy(frame + 4, pqPhoneLegacyIconPayload, firstLength);
+    dlc = 4U + firstLength;
+    return true;
+  }
+  const uint16_t offset = 4U + (uint16_t)(index - 1U) * 7U;
+  if(offset >= pqPhoneLegacyIconPayloadLength) return false;
+  const uint16_t remainder = pqPhoneLegacyIconPayloadLength - offset;
+  const uint8_t size = remainder > 7U ? 7U : (uint8_t)remainder;
+  frame[0] = (uint8_t)(0xD0U | ((index - 1U) & 0x0FU));
+  memcpy(frame + 1, pqPhoneLegacyIconPayload + offset, size);
+  dlc = 1U + size;
+  return true;
+}
+
+static void pqPhoneRecentSwitchFrame(uint8_t frame) {
+  if(!pqPhoneOemKeepaliveEnabled || !pqPhoneUiFixEnabled) return;
+  // Request visibility; never report the target as already focused.
+  pqPhoneDesiredFrame=frame;
+  pqPhoneCurrentPage=frame;
+  // Require an actual cluster reply after changing pages, and invalidate the
+  // acknowledgement for the old page.
+  pqPhoneRecentFrame2Confirmed=false;
+  pqPhoneOverviewFrame1Confirmed=false;
+  pqPhoneFrameSwitchPending=true;
+  pqPhoneFrameSwitchRetries=0;
+  pqPhoneFrameSwitchLastTxMs=0;
+  pqPhoneLastPageRequestMs=millis();
+  const uint8_t reply[8]={0x4A,0xD3,frame,0x00,frame,0x07,0x01,0x01};
+  memcpy(pqPhoneD3Reply,reply,sizeof(reply));
+  pqPhoneD3ReplyPending=true;
+  pqPhonePageRequested=true;
+  pqPhoneRecentScrollPending=(frame==2U);
+  pqPhoneOemKeepaliveDue=millis()+10UL;
+  Serial.printf("[PQ RECENT FOCUS] request=%u cluster=%u pending=%u (no synthetic focus ACK)\n",
+    (unsigned)frame,(unsigned)pqPhoneClusterFocusedFrame,
+    (unsigned)pqPhoneFrameSwitchPending);
+}
+
+static void pqPhoneLegacyRequestRefresh() {
+  if(!pqPhoneOemUiV2Enabled && pqPhoneOemKeepaliveEnabled && pqPhoneUiFixEnabled)
+    pqPhonePageRequested = true;
+}
+
+static void resetPqPhoneLegacyIconStartup() {
+  pqPhoneLegacyPlainFrameCompleted = false;
+  pqPhoneLegacyD5Seen = false;
+  pqPhoneLegacyFocusedD3Seen = false;
+  pqPhoneLegacyFocusedD3SinceMs = 0;
+  pqPhoneLegacyD5SinceMs = 0;
+  pqPhoneLegacyPlainFrameMs = 0;
+  pqPhoneLegacyIconsAutoActivated = false;
+  if(pqPhoneLegacyIconsAutoEnabled) pqPhoneLegacyIconsEnabled = false;
+}
+
+static void updatePqPhoneLegacyIconStartup() {
+  if(!pqPhoneLegacyIconsAutoEnabled || pqPhoneLegacyIconsAutoActivated ||
+     pqPhoneOemUiV2Enabled || pqPhoneLegacyIconsEnabled ||
+     !pqIgnitionState || !simulateGatewayEnabled ||
+     !pqPhoneOemKeepaliveEnabled || !pqPhoneUiFixEnabled ||
+     pqPhoneOemMenuActive || pqPhoneTransferActive ||
+     !pqPhoneLegacyPlainFrameCompleted ||
+     (!pqPhoneLegacyD5Seen && !pqPhoneLegacyFocusedD3Seen)) return;
+
+  const uint32_t now = millis();
+  uint32_t readySince = pqPhoneLegacyPlainFrameMs;
+  if(pqPhoneLegacyD5Seen && pqPhoneLegacyD5SinceMs > readySince)
+    readySince = pqPhoneLegacyD5SinceMs;
+  if(pqPhoneLegacyFocusedD3Seen && pqPhoneLegacyFocusedD3SinceMs > readySince)
+    readySince = pqPhoneLegacyFocusedD3SinceMs;
+  if(!readySince || now - readySince < PQ_PHONE_LEGACY_ICONS_SETTLE_MS) return;
+  if(pqPhonePageTransferActive || pqPhoneOemSegmentPending) return;
+
+  pqPhoneLegacyIconsEnabled = true;
+  pqPhoneLegacyIconsAutoActivated = true;
+  pqPhoneLegacyRequestRefresh();
+  Serial.printf("[PQ PHONE ICONS AUTO] established via %s; first D4 complete; enabled live icons after %lu ms\n",
+                pqPhoneLegacyFocusedD3Seen ? "focused D3" : "D5 request",
+                (unsigned long)(now - readySince));
+}
+// If the initial MFA bootstrap times out without a real page request, retry
+// the same proven 24-frame legacy session once, without an ignition cycle.
+static void updatePqPhoneLegacyStartupRecovery() {
+  if(!pqPhoneLegacyIconsAutoEnabled || pqPhoneLegacyRecoveryAttempts >= 1U ||
+     !pqIgnitionState || !simulateGatewayEnabled ||
+     !pqPhoneOemKeepaliveEnabled || pqPhoneOemUiV2Enabled ||
+     !pqPhoneLegacyPlainFrameCompleted || !pqPhoneLegacyPlainFrameMs ||
+     pqPhoneLegacyD5Seen || pqPhoneLegacyFocusedD3Seen ||
+     pqPhoneOemMenuEnabled || pqPhoneOemMenuActive ||
+     pqPhonePageTransferActive || pqPhoneOemSegmentPending ||
+     pqPhoneTransferActive || pqPhoneD3ReplyPending) return;
+  const uint32_t now = millis();
+  if(now - pqPhoneLegacyPlainFrameMs < PQ_PHONE_LEGACY_RECOVERY_MS) return;
+  ++pqPhoneLegacyRecoveryAttempts;
+  pqPhoneOemMenuEnabled = true;
+  pqPhoneOemMenuActive = false;
+  pqPhoneOemMenuStep = 0;
+  pqPhoneOemMenuDue = now + 250UL;
+  pqPhoneOemKeepaliveEnabled = false;
+  pqPhoneOemD7Pending = false;
+  pqPhonePageRequested = false;
+  resetPqPhoneLegacyIconStartup();
+  Serial.println(F("[PQ PHONE RECOVERY] no D5/focused D3 after legacy bootstrap; one-time replay queued"));
+}
+static bool pqPhoneOemUiFocus = false;
+static uint8_t pqPhoneOemUiVisibleFrame = 0;
+static uint8_t pqPhoneOemUiFrameToSend = 7;
+static bool pqPhoneOemUiFramePending = false;
+static bool pqPhoneOemUiD2RxPending = false;
+static bool pqPhoneOemUiD2ReplyPending = false;
+static bool pqPhoneOemUiD2TxActive = false;
+static uint8_t pqPhoneOemUiD2RxBytes[8] = {2,7,8,0,0,0,0,0};
+static uint8_t pqPhoneOemUiD2ReplyStep = 0;
+static uint8_t pqPhoneOemUiAsgCapabilities[2] = {0,3};
+static uint8_t pqPhoneOemUiAsgConfig[2] = {1,0};
+static uint8_t pqPhoneOemUiPropertyMask = 0;
+static uint8_t pqPhoneOemUiFrameBuffer[128];
+static uint16_t pqPhoneOemUiFrameLength = 0;
+static uint16_t pqPhoneOemUiFrameOffset = 0;
+static uint8_t pqPhoneOemUiFrameSeq = 0;
+static bool pqPhoneOemUiFrameStarted = false;
+static uint32_t pqPhoneOemUiD3Requests = 0;
+static uint32_t pqPhoneOemUiD4Requests = 0;
+static uint32_t pqPhoneOemUiD4Acks = 0;
+static uint32_t pqPhoneOemUiD4Sent = 0;
+static uint32_t pqPhoneOemUiTxErrors = 0;
+static uint32_t pqPhoneOemUiLastFrameRequestMs = 0;
+static uint32_t pqPhoneOemUiLastFrameTxMs = 0;
+static uint8_t pqPhoneOemUiLastAckFrame = 0;
+static bool pqPhoneOemUiStatusAllPending = false;
+static uint8_t pqPhoneOemUiStatusAllStep = 0;
+static uint32_t pqPhoneOemUiGetAllRequests = 0;
+static uint32_t pqPhoneOemUiStatusAllSent = 0;
+static uint32_t pqPhoneOemUiStatusReplies = 0;
+
+
+void resetPqPhoneOemUiV2() {
+  pqPhoneOemUiFocus = false;
+  pqPhoneOemUiVisibleFrame = 0;
+  pqPhoneOemUiFrameToSend = 7;
+  pqPhoneOemUiFramePending = pqPhoneOemUiV2Enabled;
+  pqPhoneOemUiD2RxPending = false;
+  pqPhoneOemUiD2ReplyPending = false;
+  pqPhoneOemUiD2TxActive = false;
+  pqPhoneOemUiD2ReplyStep = 0;
+  pqPhoneOemUiPropertyMask = 0;
+  pqPhoneOemUiStatusAllPending = false;
+  pqPhoneOemUiStatusAllStep = 0;
+  pqPhoneOemUiFrameLength = 0;
+  pqPhoneOemUiFrameOffset = 0;
+  pqPhoneOemUiFrameSeq = 0;
+  pqPhoneOemUiFrameStarted = false;
+  pqPhoneOemUiLastFrameTxMs = 0;
+  pqPhonePageTransferActive = false;
+  pqPhonePageRequested = false;
+  pqPhoneD3ReplyPending = false;
+  pqPhoneOemUiAsgCapabilities[0] = 0;
+  pqPhoneOemUiAsgCapabilities[1] = 3;
+  pqPhoneOemUiAsgConfig[0] = 1;
+  pqPhoneOemUiAsgConfig[1] = 0;
+  pqPhoneOemUiD2RxBytes[0] = 2;
+  pqPhoneOemUiD2RxBytes[1] = 7;
+  pqPhoneOemUiD2RxBytes[2] = 8;
+  for(uint8_t i=3;i<8;i++) pqPhoneOemUiD2RxBytes[i] = 0;
+}
+
+static bool pqPhoneOemUiAppend(uint8_t b) {
+  if(pqPhoneOemUiFrameLength >= sizeof(pqPhoneOemUiFrameBuffer)) return false;
+  pqPhoneOemUiFrameBuffer[pqPhoneOemUiFrameLength++] = b;
+  return true;
+}
+
+static bool pqPhoneOemUiAppendCell(uint8_t position, const uint8_t *text, uint8_t size) {
+  if(pqPhoneOemUiFrameLength + 4U + size > sizeof(pqPhoneOemUiFrameBuffer)) return false;
+  pqPhoneOemUiAppend(position);
+  pqPhoneOemUiAppend(0x00);
+  pqPhoneOemUiAppend(0x80);
+  pqPhoneOemUiAppend(size);
+  for(uint8_t i=0;i<size;i++) pqPhoneOemUiAppend(text[i]);
+  return true;
+}
+
+static bool pqPhoneOemUiBuildFrame(uint8_t frame) {
+  pqPhoneOemUiFrameLength = 0;
+  pqPhoneOemUiFrameOffset = 0;
+  pqPhoneOemUiFrameSeq = 0;
+  pqPhoneOemUiFrameStarted = false;
+  // Array: frame ID, top item, operation, recordAddress=7, start=0, elements.
+  pqPhoneOemUiAppend(frame);
+  pqPhoneOemUiAppend(0x00);
+  pqPhoneOemUiAppend(0x00);
+  pqPhoneOemUiAppend(0x47);
+  pqPhoneOemUiAppend(0x00);
+  if(frame != 7 && frame != 1) return pqPhoneOemUiAppend(0x00);
+  pqPhoneOemUiAppend(0x04);
+  static const uint8_t title[] = {'V','A','G','b','i','t'};
+  static const uint8_t state[] = {'P','h','o','n','e',' ','s','t','a','n','d','b','y'};
+  static const uint8_t loading[] = {'S','t','a','r','t','i','n','g',' ','p','h','o','n','e'};
+  if(!pqPhoneOemUiAppendCell(0,title,sizeof(title))) return false;
+  if(!pqPhoneOemUiAppendCell(1,frame==7 ? state : loading,
+       frame==7 ? sizeof(state) : sizeof(loading))) return false;
+  if(frame==7) {
+    // Cell 2: battery, space, Bluetooth (as observed in OEM PQ traces).
+    uint8_t status[7] = {0xEF,0xB0,0x84,0x20,0xEF,0x9F,0xBE};
+    const uint8_t battery = pqPhoneOemUiBatteryBars <= 4 ? pqPhoneOemUiBatteryBars : 0;
+    status[2] = (uint8_t)(0x84 - battery); // U+FC04 (empty) to U+FC00 (full)
+    const uint8_t statusSize = pqPhoneOemUiBtIconEnabled ? 7 : 3;
+    if(!pqPhoneOemUiAppendCell(2,status,statusSize)) return false;
+
+    // Cell 3: five Unicode private-use signal bar characters.
+    uint8_t signal[15];
+    const uint8_t bars = pqPhoneOemUiSignalBars <= 5 ? pqPhoneOemUiSignalBars : 0;
+    for(uint8_t i=0;i<5;i++) {
+      signal[i*3] = 0xEF;
+      signal[i*3+1] = 0xA0;
+      signal[i*3+2] = (uint8_t)((i < bars ? 0x83 : 0x88) + i);
+    }
+    if(!pqPhoneOemUiAppendCell(3,signal,sizeof(signal))) return false;
+  } else {
+    if(!pqPhoneOemUiAppendCell(2,nullptr,0)) return false;
+    if(!pqPhoneOemUiAppendCell(3,nullptr,0)) return false;
+  }
+  return true;
+}
+
+static void pqPhoneOemUiQueueFrame(uint8_t frame) {
+  pqPhoneOemUiFrameToSend = frame;
+  pqPhoneOemUiFramePending = true;
+  pqPhoneOemUiLastFrameRequestMs = millis();
+  if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive)
+    pqPhoneOemKeepaliveDue = millis() + 10UL;
+}
+
+static void pqPhoneOemUiQueueIfStale(uint8_t frame) {
+  if(pqPhoneOemUiFramePending && pqPhoneOemUiFrameToSend==frame) return;
+  if(pqPhonePageTransferActive && pqPhoneCurrentPage==frame) return;
+  if(pqPhoneOemUiLastFrameTxMs && millis()-pqPhoneOemUiLastFrameTxMs<3000UL) return;
+  pqPhoneOemUiQueueFrame(frame);
+}
+
+void queuePqPhoneOemUiV2Request(uint8_t len, const uint8_t *data) {
+  if(!pqPhoneOemUiV2Enabled || !pqPhoneOemKeepaliveEnabled || !data || len<2) return;
+
+  // GetAll is answered once by the bootstrap, then on demand by the provider.
+  if(len == 2 && data[0] == 0x1A && data[1] == 0xC1) {
+    ++pqPhoneOemUiGetAllRequests;
+    if(!pqPhoneOemUiStatusAllPending) {
+      pqPhoneOemUiStatusAllStep = 0;
+      pqPhoneOemUiStatusAllPending = true;
+    }
+    pqPhoneOemKeepaliveDue = millis() + 10UL;
+    Serial.printf("[PQ PHONE OEM UI] GetAll received, pending StatusAll count=%lu\n",
+                  (unsigned long)pqPhoneOemUiGetAllRequests);
+    return;
+  }
+  // D5 is FrameDataAck (Set), NOT a request to retransmit D4.
+  if(len>=3 && data[0]==0x0A && data[1]==0xD5) {
+    ++pqPhoneOemUiD4Acks;
+    pqPhoneOemUiLastAckFrame = data[2];
+    if(pqPhoneOemUiD4Acks<=6)
+      Serial.printf("[PQ PHONE OEM UI] FrameData ACK frame=%u count=%lu\n",
+                    (unsigned)data[2], (unsigned long)pqPhoneOemUiD4Acks);
+    return;
+  }
+  // D7 is LsgStatus (Set). No immediate response is required.
+  if(len>=3 && data[0]==0x0A && data[1]==0xD7) return;
+
+  // GetArray D4 is a segmented request with exactly four bytes of data.
+  if(len>=8 && (data[0]&0xF0)==0x80 && data[2]==0x1A && data[3]==0xD4) {
+    const uint16_t requestedLength=((uint16_t)(data[0]&0x0F)<<8)|data[1];
+    if(requestedLength==4) {
+      ++pqPhoneOemUiD4Requests;
+      pqPhoneOemUiQueueFrame(data[4]);
+      if(pqPhoneOemUiD4Requests<=8)
+        Serial.printf("[PQ PHONE OEM UI] GetArray frame=%u count=%lu\n",
+                      (unsigned)data[4], (unsigned long)pqPhoneOemUiD4Requests);
+    }
+    return;
+  }
+
+  // The cluster's MFL_BlockDefinition SetGet is segmented on channel 1.
+  if(len>=8 && (data[0]&0xF0)==0x90 && data[1]==8 &&
+     data[2]==0x2A && data[3]==0xD2) {
+    memcpy(pqPhoneOemUiD2RxBytes, data+4, 4);
+    pqPhoneOemUiD2RxPending = true;
+    return;
+  }
+  if(pqPhoneOemUiD2RxPending && len>=5 && (data[0]&0xF0)==0xD0) {
+    memcpy(pqPhoneOemUiD2RxBytes+4,data+1,4);
+    pqPhoneOemUiD2RxPending=false;
+    pqPhoneOemUiD2ReplyPending=true;
+    pqPhoneOemUiD2ReplyStep=0;
+    pqPhoneOemKeepaliveDue=millis()+10UL;
+    return;
+  }
+
+  if(len>=4 && data[0]==0x2A && data[1]==0xD0) {
+    pqPhoneOemUiAsgCapabilities[0]=data[2];
+    pqPhoneOemUiAsgCapabilities[1]=data[3];
+    pqPhoneOemUiPropertyMask|=1;
+    pqPhoneOemKeepaliveDue=millis()+10UL;
+    return;
+  }
+  if(len>=4 && data[0]==0x2A && data[1]==0xD1) {
+    pqPhoneOemUiAsgConfig[0]=data[2];
+    pqPhoneOemUiAsgConfig[1]=data[3];
+    pqPhoneOemUiPropertyMask|=2;
+    pqPhoneOemKeepaliveDue=millis()+10UL;
+    return;
+  }
+  if(len<8 || data[0]!=0x2A || data[1]!=0xD3) return;
+
+  ++pqPhoneOemUiD3Requests;
+  const uint8_t requestFrame=data[2];
+  uint8_t reply[8]={0x4A,0xD3,requestFrame,0,0,0,0,0};
+  if(requestFrame==0xFE && data[6]==0x03) {
+    // Cluster asks to open the Telephone menu, OEM selects frame 7.
+    reply[2]=7; reply[6]=3; reply[7]=2;
+    pqPhoneOemUiFocus=false;
+    pqPhoneOemUiVisibleFrame=7;
+    pqPhoneOemUiQueueIfStale(7);
+  } else if(requestFrame==7 && data[5]==7 && data[6]==1) {
+    // Cluster reports frame 7 visible and focused.
+    reply[2]=7; reply[4]=7; reply[5]=7; reply[6]=1; reply[7]=1;
+    pqPhoneOemUiFocus=true;
+    pqPhoneOemUiVisibleFrame=7;
+    pqPhoneOemUiQueueIfStale(7);
+  } else if(requestFrame==7 && data[5]==0 && data[6]==0) {
+    // Cluster hides the Telephone page.
+    reply[2]=7;
+    pqPhoneOemUiFocus=false;
+    pqPhoneOemUiVisibleFrame=0;
+  } else if(requestFrame==0xFF) {
+    // Cluster leaves the Phone page.
+    reply[2]=0xFF;
+    pqPhoneOemUiFocus=false;
+    pqPhoneOemUiVisibleFrame=0;
+  } else if(requestFrame==0) {
+    // Initial connection to Secondary Display.
+    reply[2]=0; reply[4]=0xFF;
+    pqPhoneOemUiFocus=false;
+    pqPhoneOemUiVisibleFrame=0;
+  } else if(requestFrame==1 && data[4]==0xFF) {
+    // OEM frame 1 hidden.
+    reply[2]=0xFF;
+    pqPhoneOemUiFocus=false;
+  } else {
+    // Preserve the ASG-reported focus for older PQ25 cluster variants.
+    reply[4]=data[4]; reply[5]=data[5]; reply[6]=data[6];
+    reply[7]=(data[6]==1) ? 1 : 0;
+    if(data[6]==1) {
+      pqPhoneOemUiFocus=true;
+      pqPhoneOemUiVisibleFrame=requestFrame;
+    }
+  }
+  memcpy(pqPhoneD3Reply,reply,sizeof(reply));
+  pqPhoneD3ReplyPending=true;
+  pqPhoneOemKeepaliveDue=millis()+10UL;
+  if(pqPhoneOemUiD3Requests<=15 || pqPhoneOemUiD3Requests%25==0)
+    Serial.printf("[PQ PHONE OEM UI] D3 request=%02X rsp=%02X focus=%u visible=%u count=%lu\n",
+      (unsigned)requestFrame,(unsigned)reply[2],(unsigned)pqPhoneOemUiFocus,
+      (unsigned)pqPhoneOemUiVisibleFrame,(unsigned long)pqPhoneOemUiD3Requests);
+}
+
+// Returns true when the new Phone engine owns this scheduler slot.
+static bool servicePqPhoneOemUiV2(uint32_t now) {
+  if(!pqPhoneOemUiV2Enabled) return false;
+  // Allow the legacy keepalive to complete its own two-frame transfers.
+  if(pqPhoneOemSegmentPending) return false;
+  const bool pending=pqPhonePageTransferActive || pqPhoneD3ReplyPending ||
+    pqPhoneOemUiStatusAllPending ||
+    pqPhoneOemUiPropertyMask || pqPhoneOemUiD2ReplyPending ||
+    pqPhoneOemUiFramePending;
+  if(!pending) return false;
+  if(!pqPhonePageTransferActive &&
+     (pqPhoneOemMenuActive || pqPhoneTransferActive || pqRadioBootActive ||
+      pqMusicActiveGroup >= 0)) return true;
+  if((int32_t)(now-pqPhoneOemKeepaliveDue)<0) return true;
+
+  // Do not interleave two segmented transfers on 0x66F channel 0.
+  if(pqPhoneOemUiStatusAllPending && !pqPhoneOemUiFrameStarted &&
+     !pqPhoneOemUiD2TxActive) {
+    const PqMusicFrame &frame = pqPhoneOemFunctionList[pqPhoneOemUiStatusAllStep];
+    if(!sendPqFrame(0x66F, frame.len, frame.bytes)) {
+      ++pqPhoneOemUiTxErrors;
+      pqPhoneOemKeepaliveDue = now + 100UL;
+      return true;
+    }
+    pqPhonePageTransferActive = true;
+    ++pqPhoneOemUiStatusAllStep;
+    if(pqPhoneOemUiStatusAllStep >= sizeof(pqPhoneOemFunctionList)/sizeof(pqPhoneOemFunctionList[0])) {
+      pqPhoneOemUiStatusAllStep = 0;
+      pqPhoneOemUiStatusAllPending = false;
+      pqPhonePageTransferActive = false;
+      ++pqPhoneOemUiStatusAllSent;
+      Serial.printf("[PQ PHONE OEM UI] StatusAll sent count=%lu\n",
+                    (unsigned long)pqPhoneOemUiStatusAllSent);
+    }
+    pqPhoneOemKeepaliveDue = now + 25UL;
+    return true;
+  }
+  if(pqPhonePageTransferActive && !pqPhoneOemUiD2TxActive) {
+    uint8_t frame[8]={};
+    uint8_t dlc=0;
+    if(!pqPhoneOemUiFrameStarted) {
+      const uint16_t n=pqPhoneOemUiFrameLength;
+      frame[0]=0x80|(uint8_t)((n>>8)&0x0F);
+      frame[1]=(uint8_t)n;
+      frame[2]=0x4A; frame[3]=0xD4;
+      const uint8_t chunk=n<4?(uint8_t)n:4;
+      memcpy(frame+4,pqPhoneOemUiFrameBuffer,chunk);
+      pqPhoneOemUiFrameOffset=chunk;
+      dlc=4+chunk;
+    } else {
+      frame[0]=0xC0|(pqPhoneOemUiFrameSeq&0x0F);
+      const uint16_t remaining=pqPhoneOemUiFrameLength-pqPhoneOemUiFrameOffset;
+      const uint8_t chunk=remaining<7?(uint8_t)remaining:7;
+      memcpy(frame+1,pqPhoneOemUiFrameBuffer+pqPhoneOemUiFrameOffset,chunk);
+      dlc=1+chunk;
+    }
+    if(!sendPqFrame(0x66F,dlc,frame)) {
+      ++pqPhoneOemUiTxErrors;
+      pqPhoneOemKeepaliveDue=now+100UL;
+      return true;
+    }
+    if(!pqPhoneOemUiFrameStarted) pqPhoneOemUiFrameStarted=true;
+    else pqPhoneOemUiFrameSeq=(pqPhoneOemUiFrameSeq+1)&0x0F;
+    if(pqPhoneOemUiFrameOffset<pqPhoneOemUiFrameLength) {
+      // Offset for a continuation must advance only once TX succeeded.
+      if((frame[0]&0xC0)==0xC0) pqPhoneOemUiFrameOffset += (dlc-1);
+    }
+    if(pqPhoneOemUiFrameOffset>=pqPhoneOemUiFrameLength) {
+      pqPhonePageTransferActive=false;
+      pqPhoneOemUiFrameStarted=false;
+      ++pqPhoneOemUiD4Sent;
+      ++pqPhonePageTransferCount;
+      pqPhoneOemUiLastFrameTxMs=now;
+      if(pqPhoneOemUiD4Sent<=10 || pqPhoneOemUiD4Sent%25==0)
+        Serial.printf("[PQ PHONE OEM UI] FrameData sent frame=%u count=%lu bytes=%u\n",
+          (unsigned)pqPhoneCurrentPage,(unsigned long)pqPhoneOemUiD4Sent,
+          (unsigned)pqPhoneOemUiFrameLength);
+    }
+    pqPhoneOemKeepaliveDue=now+25UL;
+    return true;
+  }
+  if(pqPhoneD3ReplyPending && !pqPhoneOemUiD2TxActive) {
+    if(!sendPqFrame(0x66F,8,pqPhoneD3Reply)) ++pqPhoneOemUiTxErrors;
+    else {
+      pqPhoneD3ReplyPending=false;
+      ++pqPhoneD3ReplyCount;
+      if(pqPhoneD3ReplyCount <= 15)
+        Serial.printf("[PQ PHONE OEM UI] TX D3 response frame=%02X count=%lu\n",
+                      (unsigned)pqPhoneD3Reply[2], (unsigned long)pqPhoneD3ReplyCount);
+    }
+    pqPhoneOemKeepaliveDue=now+30UL;
+    return true;
+  }
+  if(pqPhoneOemUiPropertyMask && !pqPhoneOemUiD2TxActive) {
+    uint8_t frame[4]={0x4A,0xD0,0,0};
+    const bool cap=(pqPhoneOemUiPropertyMask&1)!=0;
+    if(cap) memcpy(frame+2,pqPhoneOemUiAsgCapabilities,2);
+    else { frame[1]=0xD1; memcpy(frame+2,pqPhoneOemUiAsgConfig,2); }
+    if(!sendPqFrame(0x66F,4,frame)) ++pqPhoneOemUiTxErrors;
+    else {
+      pqPhoneOemUiPropertyMask &= (uint8_t)~(cap?1:2);
+      ++pqPhoneOemUiStatusReplies;
+      if(pqPhoneOemUiStatusReplies <= 15)
+        Serial.printf("[PQ PHONE OEM UI] TX %s status count=%lu\n",
+                      cap ? "D0" : "D1", (unsigned long)pqPhoneOemUiStatusReplies);
+    }
+    pqPhoneOemKeepaliveDue=now+30UL;
+    return true;
+  }
+  if(pqPhoneOemUiD2ReplyPending) {
+    uint8_t frame[8]={};
+    uint8_t dlc=0;
+    if(pqPhoneOemUiD2ReplyStep==0) {
+      const uint8_t begin[]={0x80,0x08,0x4A,0xD2};
+      memcpy(frame,begin,4);
+      memcpy(frame+4,pqPhoneOemUiD2RxBytes,4);
+      dlc=8;
+    } else {
+      frame[0]=0xC0;
+      memcpy(frame+1,pqPhoneOemUiD2RxBytes+4,4);
+      dlc=5;
+    }
+    if(!sendPqFrame(0x66F,dlc,frame)) ++pqPhoneOemUiTxErrors;
+    else {
+      ++pqPhoneOemUiD2ReplyStep;
+      pqPhonePageTransferActive=true;
+      pqPhoneOemUiD2TxActive=true;
+      if(pqPhoneOemUiD2ReplyStep==2) {
+        Serial.println(F("[PQ PHONE OEM UI] TX D2 segmented status complete"));
+        pqPhoneOemUiD2ReplyPending=false;
+        pqPhoneOemUiD2ReplyStep=0;
+        pqPhoneOemUiD2TxActive=false;
+        pqPhonePageTransferActive=false;
+      }
+    }
+    pqPhoneOemKeepaliveDue=now+30UL;
+    return true;
+  }
+  if(pqPhoneOemUiFramePending) {
+    const uint8_t requestedFrame=pqPhoneOemUiFrameToSend;
+    pqPhoneOemUiFramePending=false;
+    if(!pqPhoneOemUiBuildFrame(requestedFrame)) {
+      ++pqPhoneOemUiTxErrors;
+      pqPhoneOemKeepaliveDue=now+250UL;
+      return true;
+    }
+    pqPhoneCurrentPage=requestedFrame;
+    pqPhonePageTransferActive=true;
+    pqPhoneOemKeepaliveDue=now+1UL;
+    return true;
+  }
+  return false;
+}
+
 void queuePqPhoneOemRequest(uint16_t id, uint8_t len, const uint8_t *data) {
   if(!pqPhoneOemKeepaliveEnabled || id!=0x67C || len<2 || !data) return;
+  if(pqPhoneOemUiV2Enabled) {
+    queuePqPhoneOemUiV2Request(len,data);
+    return;
+  }
   if(len>=3 && data[0]==0x0A && data[1]==0xD7 && data[2]==0x01) {
     pqPhoneOemD7Pending=true;
     if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive)
@@ -3243,41 +5974,99 @@ void queuePqPhoneOemRequest(uint16_t id, uint8_t len, const uint8_t *data) {
   }
   if(!pqPhoneUiFixEnabled) return;
   if(len>=8 && data[0]==0x2A && data[1]==0xD3) {
-    // OEM 2A D3 SetGet. Status describes the active Phone display page.
-    const uint8_t requested=data[2];
-    const uint8_t page=(requested>=1 && requested<=3) ? requested : 1;
-    pqPhoneCurrentPage=page;
+    // ASG FrameStatus layout: frame, priority, focusedFrame, keyBlocks,
+    // ASG response, FSG request. The cluster, not the bridge, owns focus.
+    const uint8_t clusterFrame=data[2];
+    const uint8_t clusterFocus=data[4];
+    const uint8_t asgResponse=data[6];
+    const uint8_t previousFocus=pqPhoneClusterFocusedFrame;
+    pqPhoneClusterFocusedFrame=clusterFocus;
+    pqPhoneClusterAsgResponse=asgResponse;
+    const bool recentActive=mqbRecent.enabled && mqbRecent.menu && mqbRecent.listView;
+    const uint8_t target=recentActive ? 2U : pqPhoneDesiredFrame;
+    pqPhoneCurrentPage=target;
     pqPhoneLastPageRequestMs=millis();
-    const uint8_t reply[8]={0x4A,0xD3,page,0x00,page,0x07,0x01,0x01};
+    // The ASG reports two separate fields: current frame and focus.
+    // In the recorded PQ25 trace, frame 2 can be active with focus=0.
+    const bool frameConfirmed=(clusterFrame==target && asgResponse==0x01U);
+    if(frameConfirmed || (clusterFocus==target && asgResponse==0x01U)) {
+      pqPhoneFrameSwitchPending=false;
+      pqPhoneFrameSwitchRetries=0;
+      if(recentActive && target==2U) pqPhoneRecentFrame2Confirmed=true;
+      if(!recentActive && target==1U) pqPhoneOverviewFrame1Confirmed=true;
+    } else if(!pqPhoneRecentFrame2Confirmed &&
+              !pqPhoneOverviewFrame1Confirmed && clusterFocus!=target &&
+              (target==1U || target==2U)) {
+      pqPhoneFrameSwitchPending=true;
+    }
+    if(clusterFocus==1U && asgResponse==1U) {
+      if(!pqPhoneLegacyFocusedD3Seen) pqPhoneLegacyFocusedD3SinceMs=millis();
+      pqPhoneLegacyFocusedD3Seen=true;
+    } else if(clusterFocus==0U || clusterFocus==0xFFU) {
+      pqPhoneLegacyFocusedD3Seen=false;
+      pqPhoneLegacyFocusedD3SinceMs=0;
+    }
+    // OEM phone remains in request-visible state while its frame has focus.
+    const uint8_t request=(uint8_t)((pqPhoneFrameSwitchPending &&
+      asgResponse==0x03U) ? 0x02U : 0x01U);
+    // FSG reports its requested visible page. ASG focus remains read-only in
+    // pqPhoneClusterFocusedFrame and is never fabricated as an ASG ACK.
+    const uint8_t reply[8]={0x4A,0xD3,target,0x00,target,0x07,0x01,request};
     memcpy(pqPhoneD3Reply,reply,sizeof(reply));
     pqPhoneD3ReplyPending=true;
-    if(page==1 && (!pqPhonePageLastSentMs || millis()-pqPhonePageLastSentMs>=2500UL))
+    if((recentActive || clusterFocus==1U) &&
+       (!pqPhonePageLastSentMs || millis()-pqPhonePageLastSentMs>=2500UL))
       pqPhonePageRequested=true;
     if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive)
       pqPhoneOemKeepaliveDue=millis()+10UL;
-    if(pqPhoneD3ReplyCount<12)
-      Serial.printf("[PQ PHONE UI RX] D3 request page=%u raw=%02X %02X %02X %02X %02X %02X\n",
-                    (unsigned)page,data[2],data[3],data[4],data[5],data[6],data[7]);
+    if(mqbRecent.trace && (previousFocus!=clusterFocus ||
+        pqPhoneFrameSwitchPending || pqPhoneD3ReplyCount<12U))
+      Serial.printf("[PQ RECENT FOCUS] ASG frame=%u focus=%u response=%u target=%u pending=%u fsgRequest=%u\n",
+        (unsigned)clusterFrame,(unsigned)clusterFocus,(unsigned)asgResponse,
+        (unsigned)target,(unsigned)pqPhoneFrameSwitchPending,(unsigned)request);
     return;
   }
   if(len>=3 && data[0]==0x0A && data[1]==0xD5) {
-    // An OEM page display request. Page 1 is the only tested D4 payload.
+    // This is FrameDataAck, not a command to send FrameData again.
+    // Do not generate an endless D4 => D5 => D4 feedback loop.
     ++pqPhonePageRequestCount;
-    if(data[2]==1) {
-      pqPhoneCurrentPage=1;
-      pqPhonePageRequested=true;
-      pqPhoneLastPageRequestMs=millis();
-      if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive)
-        pqPhoneOemKeepaliveDue=millis()+10UL;
+    if(data[2]==1U || (data[2]==2U && mqbRecent.menu && mqbRecent.listView)) {
+      if(!pqPhoneLegacyD5Seen) pqPhoneLegacyD5SinceMs=millis();
+      pqPhoneLegacyD5Seen=true;
     }
-    if(pqPhonePageRequestCount<=10)
-      Serial.printf("[PQ PHONE UI RX] D5 page=%u requests=%lu\n",
-                   (unsigned)data[2],(unsigned long)pqPhonePageRequestCount);
+    if(data[2]==2U && mqbRecent.menu && mqbRecent.listView) {
+      // Acknowledge real FrameData delivery, not synthetic ASG focus.
+      pqPhoneRecentFrame2Confirmed=true;
+      pqPhoneFrameSwitchPending=false;
+      pqPhoneFrameSwitchRetries=0;
+    } else if(data[2]==1U && !mqbRecent.menu &&
+              pqPhoneDesiredFrame==1U) {
+      // Without this ACK, focus=0 left frame 1 in an endless D3 retry loop.
+      pqPhoneOverviewFrame1Confirmed=true;
+      pqPhoneFrameSwitchPending=false;
+      pqPhoneFrameSwitchRetries=0;
+      if(mqbRecent.trace)
+        Serial.println(F("[PQ RECENT FOCUS] Phone overview frame 1 confirmed"));
+    }
+    if(mqbRecent.trace && data[2]==2U)
+      Serial.printf("[PQ RECENT ACK] FrameDataAck frame=%u selection=%u focused=%u\n",
+        (unsigned)data[2],(unsigned)mqbRecent.selected,
+        (unsigned)pqPhoneClusterFocusedFrame);
   }
+
 }
 
 void updatePqPhoneOemKeepalive() {
   if(!pqPhoneOemKeepaliveEnabled) return;
+  const uint32_t heartbeatNow=millis();
+  if(!pqPhoneOemUiV2Enabled && pqPhoneUiFixEnabled &&
+     mqbRecent.enabled && mqbRecent.menu && mqbRecent.listView &&
+     pqPhoneCurrentPage==2U && pqPhonePageLastSentMs &&
+     !pqPhonePageTransferActive && !pqPhonePageRequested &&
+     (uint32_t)(heartbeatNow-pqPhonePageLastSentMs)>=4500UL) {
+    pqPhonePageRequested=true;
+    pqPhoneOemKeepaliveDue=heartbeatNow+10UL;
+  }
   if(!pqIgnitionState || !simulateGatewayEnabled || !pqReady || !pqTxEnabled ||
      !pqMediaEnabled || !pqRadioReplayEnabled) {
     pqPhoneOemKeepaliveEnabled=false;
@@ -3289,54 +6078,115 @@ void updatePqPhoneOemKeepalive() {
     Serial.println(F("[PQ PHONE KEEPALIVE] stopped; gateway or ignition inactive"));
     return;
   }
-  // A two-frame BAP response must finish before other providers can send.
+  // Waiting music jobs must not starve the cluster's 500 ms Phone retries.
+  const bool phoneReplyPending = pqPhoneOemUiV2Enabled ?
+    (pqPhoneOemUiStatusAllPending || pqPhoneD3ReplyPending ||
+     pqPhoneOemUiPropertyMask || pqPhoneOemUiD2ReplyPending ||
+     pqPhonePageTransferActive || pqPhoneOemUiFramePending) :
+    (pqPhoneUiFixEnabled &&
+     (pqPhoneD3ReplyPending || pqPhonePageRequested || pqPhoneOemD7Pending));
+  // Prioritize an icon refresh without changing the original legacy boot path.
+  // Active Radio and BAP transfers still finish before Phone takes over.
   if(!pqPhoneOemSegmentPending && !pqPhonePageTransferActive &&
      (pqPhoneOemMenuActive || pqPhoneTransferActive || pqRadioBootActive ||
-      pqMediaPending || pqBapReplyCount || pqMusicActiveGroup>=0 ||
-      pqMusicPendingMask || pqMusicAutoPending)) return;
+      pqMusicActiveGroup >= 0 ||
+      (!phoneReplyPending && (pqMediaPending || pqBapReplyCount ||
+                              pqMusicPendingMask || pqMusicAutoPending)))) return;
 
   const uint32_t now=millis();
+  if(pqPhoneOemUiV2Enabled && servicePqPhoneOemUiV2(now)) return;
   if((int32_t)(now-pqPhoneOemKeepaliveDue)<0) return;
+  if(!pqPhoneOemUiV2Enabled && pqPhoneUiFixEnabled &&
+     pqPhoneFrameSwitchPending && !pqPhoneD3ReplyPending &&
+     !pqPhonePageRequested && !pqPhonePageTransferActive &&
+     !pqPhoneOemSegmentPending &&
+     pqPhoneFrameSwitchRetries<12U &&
+     (!pqPhoneFrameSwitchLastTxMs ||
+      now-pqPhoneFrameSwitchLastTxMs>=750UL)) {
+    const uint8_t reply[8]={0x4A,0xD3,pqPhoneDesiredFrame,0x00,
+      pqPhoneDesiredFrame,0x07,0x01,0x01};
+    memcpy(pqPhoneD3Reply,reply,sizeof(reply));
+    pqPhoneD3ReplyPending=true;
+    ++pqPhoneFrameSwitchRetries;
+  }
 
-  if(pqPhoneUiFixEnabled && pqPhonePageTransferActive) {
-    const PqPhoneKeepaliveFrame &f=pqPhoneTestPageFrames[pqPhonePageTransferStep];
-    if(!sendPqFrame(0x66F,f.len,f.bytes)) {
+  if(!pqPhoneOemUiV2Enabled && pqPhoneUiFixEnabled && pqPhoneRecentScrollPending &&
+     !pqPhonePageTransferActive && !pqPhoneD3ReplyPending && !pqPhonePageRequested &&
+     mqbRecent.enabled && mqbRecent.menu && mqbRecent.listView) {
+    // Real OEM trace: ScrollBar LSG 0x2B / FCT 0x16, frame 2.
+    const uint8_t total=mqbRecent.count;
+    const uint8_t pos=total>1U ? (uint8_t)((uint16_t)mqbRecent.selected*10U/(total-1U)) : 0U;
+    const uint8_t scrollbar[6]={0x4A,0xD6,0x02,0x01,0x0A,pos};
+    if(sendPqFrame(0x66F,sizeof(scrollbar),scrollbar)) pqPhoneRecentScrollPending=false;
+    else ++pqPhoneOemKeepaliveErr;
+    pqPhoneOemKeepaliveDue=now+35UL;
+    return;
+  }
+  if(!pqPhoneOemUiV2Enabled && pqPhoneUiFixEnabled && pqPhonePageTransferActive) {
+    uint8_t iconFrame[8] = {};
+    uint8_t iconDlc = 0;
+    const PqPhoneKeepaliveFrame &original = pqPhoneTestPageFrames[pqPhonePageTransferStep < pqPhoneTestPageFrameCount ? pqPhonePageTransferStep : 0];
+    if(pqPhoneLegacyTransferUseIcons && !pqPhoneLegacyGetIconSegment(pqPhonePageTransferStep, iconFrame, iconDlc)) {
+      ++pqPhoneOemKeepaliveErr;
+      pqPhonePageTransferActive = false;
+      pqPhonePageTransferStep = 0;
+      pqPhoneOemKeepaliveDue = now + 100UL;
+      return;
+    }
+    const uint8_t dlc = pqPhoneLegacyTransferUseIcons ? iconDlc : original.len;
+    const uint8_t *payload = pqPhoneLegacyTransferUseIcons ? iconFrame : original.bytes;
+    if(!sendPqFrame(0x66F, dlc, payload)) {
       ++pqPhoneOemKeepaliveErr;
       pqPhoneOemKeepaliveDue=now+100UL;
       return;
     }
     ++pqPhonePageTransferStep;
-    if(pqPhonePageTransferStep==pqPhoneTestPageFrameCount) {
+    const uint8_t total = pqPhoneLegacyTransferUseIcons ? pqPhoneLegacyIconSegmentCount() : pqPhoneTestPageFrameCount;
+    if(pqPhonePageTransferStep==total) {
       pqPhonePageTransferActive=false;
       pqPhonePageTransferStep=0;
       ++pqPhonePageTransferCount;
       pqPhonePageLastSentMs=now;
-      Serial.printf("[PQ PHONE UI] D4 display page complete count=%lu\n",
-                    (unsigned long)pqPhonePageTransferCount);
+      if(mqbRecent.menu && mqbRecent.listView) pqPhoneRecentScrollPending=true;
+      if(!pqPhoneLegacyTransferUseIcons) {
+        pqPhoneLegacyPlainFrameCompleted = true;
+        if(!pqPhoneLegacyPlainFrameMs) pqPhoneLegacyPlainFrameMs = now;
+      }
+      if(pqPhonePageTransferCount <= 10 || pqPhonePageTransferCount % 25 == 0)
+        Serial.printf("[PQ PHONE UI] D4 legacy page complete count=%lu icons=%u bytes=%u\n",
+          (unsigned long)pqPhonePageTransferCount,
+          (unsigned)pqPhoneLegacyTransferUseIcons,
+          (unsigned)(pqPhoneLegacyTransferUseIcons ? pqPhoneLegacyIconPayloadLength : 48));
     }
-    pqPhoneOemKeepaliveDue=now+f.gapAfterMs;
+    pqPhoneOemKeepaliveDue=now+20UL;
     return;
   }
 
-  if(pqPhoneUiFixEnabled && pqPhoneD3ReplyPending && !pqPhoneOemSegmentPending) {
+  if(!pqPhoneOemUiV2Enabled && pqPhoneUiFixEnabled && pqPhoneD3ReplyPending && !pqPhoneOemSegmentPending) {
     if(!sendPqFrame(0x66F,8,pqPhoneD3Reply)) {
       ++pqPhoneOemKeepaliveErr;
       pqPhoneOemKeepaliveDue=now+100UL;
       return;
     }
     pqPhoneD3ReplyPending=false;
+    pqPhoneFrameSwitchLastTxMs=now;
     ++pqPhoneD3ReplyCount;
     pqPhoneOemKeepaliveDue=now+35UL;
-    if(pqPhoneD3ReplyCount<=10 || pqPhoneD3ReplyCount%25==0)
-      Serial.printf("[PQ PHONE UI] D3 active page=%u responses=%lu\n",
-                    (unsigned)pqPhoneCurrentPage,(unsigned long)pqPhoneD3ReplyCount);
+    if(pqPhoneD3ReplyCount<=10 || pqPhoneD3ReplyCount%25==0 ||
+       pqPhoneFrameSwitchPending)
+      Serial.printf("[PQ PHONE UI] D3 target=%u clusterFocus=%u switchPending=%u tx=%lu\n",
+                    (unsigned)pqPhoneCurrentPage,
+                    (unsigned)pqPhoneClusterFocusedFrame,
+                    (unsigned)pqPhoneFrameSwitchPending,
+                    (unsigned long)pqPhoneD3ReplyCount);
     return;
   }
 
-  if(pqPhoneUiFixEnabled && pqPhonePageRequested && !pqPhoneOemSegmentPending) {
+  if(!pqPhoneOemUiV2Enabled && pqPhoneUiFixEnabled && pqPhonePageRequested && !pqPhoneOemSegmentPending) {
     pqPhonePageRequested=false;
     pqPhonePageTransferActive=true;
     pqPhonePageTransferStep=0;
+    pqPhoneLegacyTransferUseIcons = pqPhoneLegacyIconsEnabled && pqPhoneLegacyBuildIconPayload();
     pqPhoneOemKeepaliveDue=now+1UL;
     return;
   }
@@ -3357,9 +6207,39 @@ void updatePqPhoneOemKeepalive() {
   }
 
   const PqPhoneKeepaliveFrame &frame=pqPhoneKeepaliveFrames[pqPhoneOemKeepaliveStep];
-  if(pqPhoneUiFixEnabled && frame.bytes[1]==0xD3) {
-    if(pqPhoneLastPageRequestMs && now-pqPhoneLastPageRequestMs<=8000UL) {
-      const uint8_t active[8]={0x3A,0xD3,pqPhoneCurrentPage,0x00,pqPhoneCurrentPage,0x07,0x01,0x01};
+  if(pqPhoneOemUiV2Enabled && (frame.bytes[1]==0xD0 || frame.bytes[1]==0xD1 ||
+                                frame.bytes[1]==0xD3 || frame.bytes[1]==0xD6)) {
+    uint8_t bytes[8]={};
+    uint8_t n=frame.len;
+    memcpy(bytes,frame.bytes,n);
+    if(frame.bytes[1]==0xD0) memcpy(bytes+2,pqPhoneOemUiAsgCapabilities,2);
+    if(frame.bytes[1]==0xD1) memcpy(bytes+2,pqPhoneOemUiAsgConfig,2);
+    if(frame.bytes[1]==0xD3 && pqPhoneOemUiFocus && pqPhoneOemUiVisibleFrame) {
+      bytes[2]=pqPhoneOemUiVisibleFrame;
+      bytes[4]=pqPhoneOemUiVisibleFrame;
+      bytes[5]=7; bytes[6]=1; bytes[7]=1;
+    }
+    if(frame.bytes[1]==0xD6 && pqPhoneOemUiVisibleFrame)
+      bytes[2]=pqPhoneOemUiVisibleFrame;
+    if(!sendPqFrame(0x66F,n,bytes)) {
+      ++pqPhoneOemKeepaliveErr;
+      pqPhoneOemKeepaliveDue=now+100UL;
+      return;
+    }
+    ++pqPhoneOemKeepaliveTx;
+    pqPhoneOemKeepaliveStep=(pqPhoneOemKeepaliveStep+1)%pqPhoneKeepaliveFrameCount;
+    pqPhoneOemKeepaliveDue=now+frame.gapAfterMs;
+    return;
+  }
+  if(!pqPhoneOemUiV2Enabled && pqPhoneUiFixEnabled && frame.bytes[1]==0xD3) {
+    const bool recentKeepalive=mqbRecent.menu && mqbRecent.listView &&
+        pqPhoneCurrentPage==2U;
+    if(recentKeepalive ||
+       (pqPhoneLastPageRequestMs &&
+        (uint32_t)(now-pqPhoneLastPageRequestMs)<=8000UL)) {
+      const uint8_t active[8]={0x3A,0xD3,pqPhoneCurrentPage,0x00,
+        pqPhoneCurrentPage,0x07,0x01,
+        (uint8_t)(pqPhoneFrameSwitchPending?0x01U:0xFFU)};
       if(!sendPqFrame(0x66F,8,active)) {
         ++pqPhoneOemKeepaliveErr;
         pqPhoneOemKeepaliveDue=now+100UL;
@@ -3517,6 +6397,14 @@ void printMqbCanHealth() {
             (unsigned long)(pqLast531 ? millis()-pqLast531 : 0),
             (unsigned)simulateGatewayEnabled,(unsigned)mibShutdownPending,
             (unsigned)pqPhoneOemAutoEnabled,(unsigned)pqPhoneOemKeepaliveEnabled);
+    Serial.printf("[BAP HEALTH] radioBoot=%u frame=%u aborts=%lu replyQ=%u replyDropped=%lu musicActive=%d musicPending=%02X musicAborts=%lu mediaPending=%u phoneQueued=%u phoneActive=%u phoneRuns=%lu phoneErrors=%lu\n",
+             (unsigned)pqRadioBootActive,(unsigned)pqRadioBootIndex,
+             (unsigned long)pqRadioBootAbortCount,(unsigned)pqBapReplyCount,
+             (unsigned long)pqBapReplyDropped,(int)pqMusicActiveGroup,
+             (unsigned)pqMusicPendingMask,(unsigned long)pqMusicAbortedTransfers,
+             (unsigned)pqMediaPending,(unsigned)pqPhoneOemMenuEnabled,
+             (unsigned)pqPhoneOemMenuActive,(unsigned long)pqPhoneOemMenuRuns,
+             (unsigned long)pqPhoneOemMenuErrors);
 }
 
 void loop()
@@ -3539,6 +6427,11 @@ void loop()
     updatePqPhoneSession();
     updatePqPhoneOemMenu();
     updatePqPhoneOemKeepalive();
+    updatePqPhoneLegacyStartupRecovery();
+    updatePqPhoneLegacyIconStartup();
+    updateMqbPhoneCallDisplay();
+    updateMqbRecent();
+    updateMqbPhoneToPq();
     updateAutoDiagnostics();
     updateMibShutdown();
     updateClock();
@@ -4761,6 +7654,7 @@ void decodePhoneNaviBap(unsigned long id, byte dlc, const byte *data)
 
 void handlePhoneBap(unsigned long id, byte dlc, const byte *data)
 {
+    decodeMqbPhoneLive(id, dlc, data);
     // Short property/status frames.
     if (dlc >= 3 && data[0] == 0x4A)
     {
@@ -6344,6 +9238,295 @@ void processCommand(String command)
     command.trim();
     command.toLowerCase();
 
+    if(command == "pqphone calls status" || command == "pqphone calls on" ||
+       command == "pqphone calls off" || command == "pqphone calls trace on" ||
+       command == "pqphone calls trace off" || command.startsWith("pqphone calls demo ")) {
+        if(command == "pqphone calls on" || command == "pqphone calls off") {
+            mqbPhoneCallsEnabled=(command=="pqphone calls on");
+            resetMqbPhoneCalls();
+            pqPhoneLegacyRequestRefresh();
+        } else if(command == "pqphone calls trace on" || command == "pqphone calls trace off") {
+            mqbPhoneCallsTrace=(command=="pqphone calls trace on");
+        } else if(command.startsWith("pqphone calls demo ")) {
+            const String mode=command.substring(19);
+            if(mode=="off") {
+                resetMqbPhoneCalls();
+            } else if(mode=="incoming" || mode=="outgoing" ||
+                      mode=="active" || mode=="hold" || mode=="end") {
+                mqbPhoneCalls.demoActive=true;
+                if(mode=="incoming" || mode=="outgoing") {
+                    resetMqbPhoneCalls();
+                    mqbPhoneCalls.demoActive=true;
+                    mqbPhoneCalls.slot=0;
+                    strcpy(mqbPhoneCalls.slots[0].name,"Test Caller");
+                    strcpy(mqbPhoneCalls.slots[0].number,"+31600000000");
+                    mqbPhoneCalls.direction=mode=="incoming"?1:2;
+                }
+                if(mode=="incoming") mqbPhoneCalls.phase=MQB_CALL_INCOMING;
+                if(mode=="outgoing") mqbPhoneCalls.phase=MQB_CALL_OUTGOING;
+                if(mode=="active") {
+                    if(mqbPhoneCalls.phase != MQB_CALL_ACTIVE &&
+                       mqbPhoneCalls.activeSinceMs == 0U) {
+                        mqbPhoneCalls.activeSinceMs=millis();
+                        mqbPhoneCalls.lastTimerSecond=UINT32_MAX;
+                    }
+                    mqbPhoneCalls.phase=MQB_CALL_ACTIVE;
+                }
+                if(mode=="hold") {
+                    if(mqbPhoneCalls.activeSinceMs == 0U) {
+                        mqbPhoneCalls.activeSinceMs=millis();
+                        mqbPhoneCalls.lastTimerSecond=UINT32_MAX;
+                    }
+                    mqbPhoneCalls.phase=MQB_CALL_HELD;
+                }
+                if(mode=="end") {
+                    mqbPhoneCalls.phase=MQB_CALL_ENDED;
+                    mqbPhoneCalls.endedAtMs=millis();
+                }
+            } else {
+                Serial.println(F("Usage: pqphone calls demo incoming/outgoing/active/hold/end/off"));
+                return;
+            }
+            mqbPhoneCallMarkChanged();
+        }
+        Serial.printf("[MQB PHONE CALL] enabled=%u phase='%s' slot=%u direction=%u "
+                      "state=%u type=%u demo=%u trace=%u rxState=%lu rxInfo=%lu "
+                      "rejected=%lu timeouts=%lu\n",
+                      (unsigned)mqbPhoneCallsEnabled,
+                      mqbPhoneCallPhaseText(mqbPhoneCalls.phase),
+                      (unsigned)mqbPhoneCalls.slot, (unsigned)mqbPhoneCalls.direction,
+                      (unsigned)mqbPhoneCalls.stateRaw, (unsigned)mqbPhoneCalls.typeRaw,
+                      (unsigned)mqbPhoneCalls.demoActive, (unsigned)mqbPhoneCallsTrace,
+                      (unsigned long)mqbPhoneCalls.rxState,
+                      (unsigned long)mqbPhoneCalls.rxInfo,
+                      (unsigned long)mqbPhoneCalls.rxRejected,
+                      (unsigned long)mqbPhoneCalls.rxTimeout);
+        Serial.printf("[MQB PHONE CALL TIMER] localElapsed=%lu s durationSyncRX=%lu slotRaw=%u "
+                      "durationAge=%lu ms\n",
+                      (unsigned long)(mqbPhoneCalls.activeSinceMs ?
+                          (millis()-mqbPhoneCalls.activeSinceMs)/1000UL : 0UL),
+                      (unsigned long)mqbPhoneCalls.rxDuration,
+                      (unsigned)(mqbPhoneCalls.slot < 7U ?
+                         mqbPhoneCalls.durationSyncRaw[mqbPhoneCalls.slot] : 0U),
+                      (unsigned long)(mqbPhoneCalls.lastDurationMs ?
+                          millis()-mqbPhoneCalls.lastDurationMs : 0UL));
+        return;
+    }
+    if(command == "pqphone calls accept status" || command == "pqphone calls accept on" ||
+       command == "pqphone calls accept off" || command == "pqphone calls accept now" ||
+       command == "pqphone calls accept focus strict" ||
+       command == "pqphone calls accept focus relaxed") {
+        if(command == "pqphone calls accept on") mqbPhoneAccept.enabled=true;
+        else if(command == "pqphone calls accept off") {
+            mqbPhoneAccept.enabled=false;
+            mqbPhoneAccept.pending=false;
+        } else if(command == "pqphone calls accept now") {
+            mqbPhoneAcceptIncomingCall("serial");
+        } else if(command == "pqphone calls accept focus strict")
+            mqbPhoneAccept.strictFocus=true;
+        else if(command == "pqphone calls accept focus relaxed")
+            mqbPhoneAccept.strictFocus=false;
+        const char *reason="unknown";
+        const bool canSend=mqbPhoneAcceptCanSend(&reason);
+        Serial.printf("[MQB PHONE ACCEPT STATUS] enabled=%u focusStrict=%u focusedD3=%u d5=%u "
+                      "ready=%u reason=%s pending=%u tx=%lu errors=%lu results=%lu "
+                      "resultCode=%u blocked=%lu okEvents=%lu\n",
+                      (unsigned)mqbPhoneAccept.enabled,(unsigned)mqbPhoneAccept.strictFocus,
+                      (unsigned)pqPhoneLegacyFocusedD3Seen,(unsigned)pqPhoneLegacyD5Seen,
+                      (unsigned)canSend,reason,(unsigned)mqbPhoneAccept.pending,
+                      (unsigned long)mqbPhoneAccept.txCount,(unsigned long)mqbPhoneAccept.txError,
+                      (unsigned long)mqbPhoneAccept.rxResults,(unsigned)mqbPhoneAccept.lastResult,
+                      (unsigned long)mqbPhoneAccept.blocked,(unsigned long)mqbPhoneAccept.keyCount);
+        return;
+    }
+    if(command == "pqphone calls hangup status" || command == "pqphone calls hangup on" ||
+       command == "pqphone calls hangup off" || command == "pqphone calls hangup now" ||
+       command == "pqphone calls hangup focus strict" ||
+       command == "pqphone calls hangup focus relaxed") {
+        if(command == "pqphone calls hangup on") mqbPhoneHangup.enabled=true;
+        else if(command == "pqphone calls hangup off") {
+            mqbPhoneHangup.enabled=false;
+            mqbPhoneHangup.pending=false;
+            mqbPhoneHangup.pendingCallId=0xFF;
+        } else if(command == "pqphone calls hangup now") {
+            mqbPhoneHangupCurrentCall("serial");
+        } else if(command == "pqphone calls hangup focus strict") {
+            mqbPhoneHangup.strictFocus=true;
+        } else if(command == "pqphone calls hangup focus relaxed") {
+            mqbPhoneHangup.strictFocus=false;
+        }
+        const char *reason="unknown";
+        const bool canSend=mqbPhoneHangupCanSend(&reason);
+        Serial.printf("[MQB PHONE HANGUP STATUS] enabled=%u focusStrict=%u focusedD3=%u d5=%u "
+                      "ready=%u reason=%s phase=%s callId=%u pending=%u "
+                      "tx=%lu errors=%lu results=%lu resultCode=%u blocked=%lu okEvents=%lu\n",
+                      (unsigned)mqbPhoneHangup.enabled,(unsigned)mqbPhoneHangup.strictFocus,
+                      (unsigned)pqPhoneLegacyFocusedD3Seen,(unsigned)pqPhoneLegacyD5Seen,
+                      (unsigned)canSend,reason,mqbPhoneCallPhaseText(mqbPhoneCalls.phase),
+                      (unsigned)(mqbPhoneCalls.slot<7U?mqbPhoneCalls.slot:0xFFU),
+                      (unsigned)mqbPhoneHangup.pending,
+                      (unsigned long)mqbPhoneHangup.txCount,
+                      (unsigned long)mqbPhoneHangup.txError,
+                      (unsigned long)mqbPhoneHangup.rxResults,
+                      (unsigned)mqbPhoneHangup.lastResult,
+                      (unsigned long)mqbPhoneHangup.blocked,
+                      (unsigned long)mqbPhoneHangup.keyCount);
+        return;
+    }
+    if(command == "pqphone mqblive on" || command == "pqphone mqblive off" ||
+       command == "pqphone mqblive status" || command == "pqphone mqblive reset" ||
+       command == "pqphone mqblive names on" || command == "pqphone mqblive names off" ||
+       command == "pqphone mqblive trace on" || command == "pqphone mqblive trace off") {
+        if(command == "pqphone mqblive on" || command == "pqphone mqblive off") {
+            mqbPhoneLiveEnabled = (command == "pqphone mqblive on");
+            pqPhoneLegacyRequestRefresh();
+        } else if(command == "pqphone mqblive reset") {
+            resetMqbPhoneLive();
+            pqPhoneLegacyRequestRefresh();
+        } else if(command == "pqphone mqblive names on" || command == "pqphone mqblive names off") {
+            mqbPhoneLiveNamesEnabled = (command == "pqphone mqblive names on");
+        } else if(command == "pqphone mqblive trace on" || command == "pqphone mqblive trace off") {
+            mqbPhoneLiveTraceEnabled = (command == "pqphone mqblive trace on");
+            pqPhoneLegacyRequestRefresh();
+        }
+        Serial.printf("[MQB PHONE LIVE] enabled=%u names=%u setupKnown=%u connected=%u type=%02X "
+                      "batteryKnown=%u batteryRaw=%02X batteryBars=%u critical=%u "
+                      "signalKnown=%u signalRaw=%u signalBars=%u device='%s' "
+                      "rxSetup=%lu rxBattery=%lu rxSignal=%lu rxName=%lu refreshes=%lu\n",
+                      (unsigned)mqbPhoneLiveEnabled, (unsigned)mqbPhoneLiveNamesEnabled,
+                      (unsigned)mqbPhoneLive.setupSeen, (unsigned)mqbPhoneLive.connected,
+                      (unsigned)mqbPhoneLive.connectionType,
+                      (unsigned)mqbPhoneLive.batteryKnown, (unsigned)mqbPhoneLive.batteryRaw,
+                      (unsigned)mqbPhoneLive.batteryBars, (unsigned)mqbPhoneLive.batteryCritical,
+                      (unsigned)mqbPhoneLive.signalKnown, (unsigned)mqbPhoneLive.signalRaw,
+                      (unsigned)mqbPhoneLive.signalBars,
+                      mqbPhoneLive.nameKnown ? mqbPhoneLive.deviceName : "",
+                      (unsigned long)mqbPhoneLive.rxSetup,
+                      (unsigned long)mqbPhoneLive.rxBattery,
+                      (unsigned long)mqbPhoneLive.rxSignal,
+                      (unsigned long)mqbPhoneLive.rxName,
+                      (unsigned long)mqbPhoneLiveRefreshes);
+        Serial.printf("[MQB PHONE NAME DIAG] start=%lu accepted=%lu rejected=%lu trace=%u\n",
+                      (unsigned long)mqbPhoneLive.rxNameStarts,
+                      (unsigned long)mqbPhoneLive.rxName,
+                      (unsigned long)mqbPhoneLive.rxNameRejected,
+                      (unsigned)mqbPhoneLiveTraceEnabled);
+        return;
+    }
+    if(command == "pqphone ui oem" || command == "pqphone ui legacy") {
+        pqPhoneOemUiV2Enabled = (command == "pqphone ui oem");
+        resetPqPhoneOemUiV2();
+        Serial.printf("[PQ PHONE OEM UI] mode=%s; restart Phone with pqphone oem on for a clean handshake\n",
+                      pqPhoneOemUiV2Enabled ? "OEM" : "LEGACY");
+        return;
+    }
+    if(command == "pqphone legacyicons on" || command == "pqphone legacyicons off" ||
+       command == "pqphone legacyicons auto on" || command == "pqphone legacyicons auto off" ||
+       command == "pqphone legacyicons status") {
+        if(command == "pqphone legacyicons auto on") {
+            pqPhoneLegacyIconsAutoEnabled = true;
+            if(!pqPhoneLegacyIconsAutoActivated && !pqPhoneLegacyIconsEnabled)
+                pqPhoneLegacyFocusedD3SinceMs = pqPhoneLegacyFocusedD3Seen ? millis() : 0;
+        } else if(command == "pqphone legacyicons auto off") {
+            pqPhoneLegacyIconsAutoEnabled = false;
+        } else if(command != "pqphone legacyicons status") {
+            pqPhoneLegacyIconsAutoEnabled = false;
+            pqPhoneLegacyIconsEnabled = (command == "pqphone legacyicons on");
+            pqPhoneLegacyRequestRefresh();
+        }
+        Serial.printf("[PQ PHONE LEGACY ICONS] enabled=%u auto=%u promoted=%u plainD4=%u d5Seen=%u focusedD3=%u mode=%s battery=%u signal=%u bluetooth=%u\n",
+            (unsigned)pqPhoneLegacyIconsEnabled,
+            (unsigned)pqPhoneLegacyIconsAutoEnabled,
+            (unsigned)pqPhoneLegacyIconsAutoActivated,
+            (unsigned)pqPhoneLegacyPlainFrameCompleted,
+            (unsigned)pqPhoneLegacyD5Seen,
+            (unsigned)pqPhoneLegacyFocusedD3Seen,
+            pqPhoneOemUiV2Enabled ? "OEM" : "LEGACY",
+            (unsigned)pqPhoneOemUiBatteryBars,
+            (unsigned)pqPhoneOemUiSignalBars,
+            (unsigned)pqPhoneOemUiBtIconEnabled);
+        return;
+    }
+    if(command == "pqphone bticon on" || command == "pqphone bticon off") {
+        pqPhoneOemUiBtIconEnabled=(command == "pqphone bticon on");
+        if(pqPhoneOemUiV2Enabled && pqPhoneOemKeepaliveEnabled)
+            pqPhoneOemUiQueueFrame(7);
+        pqPhoneLegacyRequestRefresh();
+        Serial.printf("[PQ PHONE OEM UI] Bluetooth glyph %s (display only, not connection state)\n",
+            pqPhoneOemUiBtIconEnabled ? "ON" : "OFF");
+        return;
+    }
+    if(command == "pqphone icons status") {
+        Serial.printf("[PQ PHONE OEM UI] fallback test values Bluetooth=%u battery=%u/4 signal=%u/5; MQB live=%u\n",
+          (unsigned)pqPhoneOemUiBtIconEnabled,(unsigned)pqPhoneOemUiBatteryBars,
+          (unsigned)pqPhoneOemUiSignalBars,(unsigned)mqbPhoneLiveEnabled);
+        return;
+    }
+    if(command.startsWith("pqphone battery ") || command.startsWith("pqphone signal ")) {
+        const bool battery=command.startsWith("pqphone battery ");
+        const String value=command.substring(battery ? 16 : 15);
+        const uint8_t maxValue=battery ? 4 : 5;
+        if(value.length()==1 && value[0]>='0' && value[0]<=(char)('0'+maxValue)) {
+            const uint8_t level=(uint8_t)(value[0]-'0');
+            if(battery) pqPhoneOemUiBatteryBars=level;
+            else pqPhoneOemUiSignalBars=level;
+            if(pqPhoneOemUiV2Enabled && pqPhoneOemKeepaliveEnabled)
+                pqPhoneOemUiQueueFrame(7);
+            pqPhoneLegacyRequestRefresh();
+            Serial.printf("[PQ PHONE OEM UI] test %s=%u (not live phone data)\n",
+              battery ? "battery" : "signal",(unsigned)level);
+        } else {
+            Serial.println(F("Usage: pqphone battery 0..4 | pqphone signal 0..5"));
+        }
+        return;
+    }
+    if(command == "pqphone ui refresh") {
+        if(pqPhoneOemUiV2Enabled && pqPhoneOemKeepaliveEnabled) {
+            pqPhoneOemUiQueueFrame(7);
+            Serial.println(F("[PQ PHONE OEM UI] frame 7 refresh queued"));
+        } else Serial.println(F("[PQ PHONE OEM UI] provider not ready or OEM UI disabled"));
+        return;
+    }
+    if(command == "pqphone ui diag") {
+        Serial.printf("[PQ PHONE UI DIAG] mode=%s keepalive=%u oemReplay=%u legacyUi=%u musicGroup=%d musicMask=%02X pending=%u pageTx=%u d3TxPending=%u\n",
+          pqPhoneOemUiV2Enabled ? "OEM_EXPERIMENTAL" : "LEGACY_STABLE",
+          (unsigned)pqPhoneOemKeepaliveEnabled, (unsigned)pqPhoneOemMenuActive,
+          (unsigned)pqPhoneUiFixEnabled, (int)pqMusicActiveGroup,
+          (unsigned)pqMusicPendingMask, (unsigned)pqPhonePageRequested,
+          (unsigned)pqPhonePageTransferActive, (unsigned)pqPhoneD3ReplyPending);
+        Serial.printf("[PQ PHONE UI DIAG] getAllPending=%u step=%u D2RxPending=%u D2TxPending=%u D2TxActive=%u D2Step=%u D0D1Mask=%02X framePending=%u frameStarted=%u frame=%u len=%u offset=%u\n",
+          (unsigned)pqPhoneOemUiStatusAllPending, (unsigned)pqPhoneOemUiStatusAllStep,
+          (unsigned)pqPhoneOemUiD2RxPending, (unsigned)pqPhoneOemUiD2ReplyPending,
+          (unsigned)pqPhoneOemUiD2TxActive, (unsigned)pqPhoneOemUiD2ReplyStep,
+          (unsigned)pqPhoneOemUiPropertyMask, (unsigned)pqPhoneOemUiFramePending,
+          (unsigned)pqPhoneOemUiFrameStarted, (unsigned)pqPhoneOemUiFrameToSend,
+          (unsigned)pqPhoneOemUiFrameLength, (unsigned)pqPhoneOemUiFrameOffset);
+        Serial.printf("[PQ PHONE STARTUP] plain=%u d5=%u focusedD3=%u auto=%u recovery=%u d3Tx=%lu\n",
+                      (unsigned)pqPhoneLegacyPlainFrameCompleted,
+                      (unsigned)pqPhoneLegacyD5Seen,
+                      (unsigned)pqPhoneLegacyFocusedD3Seen,
+                      (unsigned)pqPhoneLegacyIconsAutoEnabled,
+                      (unsigned)pqPhoneLegacyRecoveryAttempts,
+                      (unsigned long)pqPhoneD3ReplyCount);
+        return;
+    }
+    if(command == "pqphone ui status") {
+        Serial.printf("[PQ PHONE OEM UI] mode=%s active=%u visible=%u focused=%u icon=%u d3Rx=%lu d3Tx=%lu getArray=%lu d4Tx=%lu d5Ack=%lu ackFrame=%u txErrors=%lu lastFrameMs=%lu\n",
+          pqPhoneOemUiV2Enabled ? "OEM" : "LEGACY",(unsigned)pqPhoneOemKeepaliveEnabled,
+          (unsigned)pqPhoneOemUiVisibleFrame,(unsigned)pqPhoneOemUiFocus,
+          (unsigned)pqPhoneOemUiBtIconEnabled,(unsigned long)pqPhoneOemUiD3Requests,
+          (unsigned long)pqPhoneD3ReplyCount,(unsigned long)pqPhoneOemUiD4Requests,
+          (unsigned long)pqPhoneOemUiD4Sent,(unsigned long)pqPhoneOemUiD4Acks,
+          (unsigned)pqPhoneOemUiLastAckFrame,(unsigned long)pqPhoneOemUiTxErrors,
+          (unsigned long)pqPhoneOemUiLastFrameTxMs);
+        Serial.printf("[PQ PHONE OEM UI] getAllRx=%lu statusAllTx=%lu replyTx=%lu statusAllPending=%u step=%u\n",
+          (unsigned long)pqPhoneOemUiGetAllRequests,
+          (unsigned long)pqPhoneOemUiStatusAllSent,
+          (unsigned long)pqPhoneOemUiStatusReplies,
+          (unsigned)pqPhoneOemUiStatusAllPending,
+          (unsigned)pqPhoneOemUiStatusAllStep);
+        return;
+    }
     if(command == "pqphone trace on" || command == "pqphone trace off") {
         pqPhoneTraceEnabled=(command=="pqphone trace on");
         Serial.printf("[PQ PHONE KI] trace %s; passive only, no CAN transmission\n",pqPhoneTraceEnabled?"ON":"OFF");return;
@@ -6370,7 +9553,172 @@ void processCommand(String command)
         Serial.printf("[PQ PHONE UI] experiment %s\n",pqPhoneUiFixEnabled?"ON":"OFF");
         return;
     }
+    if(command == "pqphone recent on" || command == "pqphone recent off") {
+        const bool on=(command == "pqphone recent on");
+        if(!on) { mqbRecent.menu=false; mqbRecent.scanning=false;
+                  mqbRecent.pending=false; mqbRecent.dialTxActive=false;
+                  mqbRecent.dialPending=false; mqbPhoneCallMarkChanged(); }
+        mqbRecent.enabled=on;
+        Serial.printf("[MQB RECENT] %s\n",on?"ON":"OFF");return;
+    }
+    if(command == "pqphone recent status") {
+        Serial.printf("[MQB RECENT] enabled=%u menu=%u demo=%u scan=%u completed=%u pending=%u group=%u offset=%u cached=%u selected=%u tx=%lu rx=%lu rejected=%lu timeout=%lu dialTx=%u dialPending=%u dialResult=%u\n",
+             (unsigned)mqbRecent.enabled,(unsigned)mqbRecent.menu,(unsigned)mqbRecent.demo,
+             (unsigned)mqbRecent.scanning,(unsigned)mqbRecent.scanComplete,(unsigned)mqbRecent.pending,
+             (unsigned)mqbRecent.category,(unsigned)mqbRecent.offset,(unsigned)mqbRecent.count,
+             (unsigned)mqbRecent.selected,(unsigned long)mqbRecent.txRequests,
+             (unsigned long)mqbRecent.rxArray,(unsigned long)mqbRecent.rxRejected,
+             (unsigned long)mqbRecent.rxTimeout,(unsigned)mqbRecent.dialTxActive,
+             (unsigned)mqbRecent.dialPending,(unsigned)mqbRecent.dialResult);
+        Serial.printf("[MQB RECENT DIAG] view=%s variant=%u cursorId=%u cursorKnown=%u requestMode=%02X requestStart=%u rawRx=%lu configRx=%lu fnListRx=%lu noResponse=%u\n",
+          mqbRecent.listView?"list":"compact",(unsigned)mqbRecent.requestVariant,
+          (unsigned)mqbRecent.cursorPos,(unsigned)mqbRecent.cursorKnown,
+          (unsigned)mqbRecent.lastRequestMode,(unsigned)mqbRecent.lastRequestStart,
+          (unsigned long)mqbRecent.rxPhoneRaw,(unsigned long)mqbRecent.rxBapConfig,
+          (unsigned long)mqbRecent.rxFunctionList,(unsigned)mqbRecent.scanNoResponse);
+        Serial.printf("[MQB RECENT TOTALS] combined=%u missed=%u received=%u dialed=%u (MFA Frame2 icon-free)\n",
+          (unsigned)mqbRecent.totalInCategory[0],(unsigned)mqbRecent.totalInCategory[1],
+          (unsigned)mqbRecent.totalInCategory[2],(unsigned)mqbRecent.totalInCategory[3]);
+        Serial.printf("[MQB RECENT FUNC] known=%u getTx=%lu getErrors=%lu missed=%u received=%u dialed=%u combined=%u\n",
+          (unsigned)mqbRecent.functionListValid,
+          (unsigned long)mqbRecent.functionListGetTx,
+          (unsigned long)mqbRecent.functionListGetErrors,
+          (unsigned)mqbRecentFunctionSupported(0x2EU),
+          (unsigned)mqbRecentFunctionSupported(0x2FU),
+          (unsigned)mqbRecentFunctionSupported(0x30U),
+          (unsigned)mqbRecentFunctionSupported(0x31U));
+        mqbRecentPrintMobileSupport();
+        Serial.printf("[MQB RECENT TRANSPORT] mode=%s (read-only GetArray only)\n",
+            mqbRecent.segmentedGetArray?"segmented":"single");
+        Serial.printf("[MQB RECENT CHANNEL] GetArray=%08lX historyRx10=%lu historyRx11=%lu\n",
+           (unsigned long)(mqbRecent.historyAsgChannel ? 0x17332801UL : 0x17332800UL),
+           (unsigned long)mqbRecent.rxHistoryOn10,(unsigned long)mqbRecent.rxHistoryOn11);
+        return;
+    }
+    if(command == "pqphone recent channel 00" || command == "pqphone recent channel 01") {
+        const uint8_t channel=command.endsWith("01") ? 1U : 0U;
+        // Stop an in-progress scan before changing channels. No dial requests
+        // are redirected: this setting only affects read-only GetArray packets.
+        if(mqbRecent.scanning) {
+          mqbRecent.scanning=false;
+          mqbRecent.pending=false;
+          mqbRecent.scanComplete=false;
+          mqbRecentTransfer.active=false;
+        }
+        mqbRecent.historyAsgChannel=channel;
+        Serial.printf("[MQB RECENT CHANNEL] GetArray=%08lX; dial/answer/hangup still use 17332800; run pqphone recent refresh\n",
+             (unsigned long)(channel ? 0x17332801UL : 0x17332800UL));
+        return;
+    }
+    if(command == "pqphone recent transport segmented" ||
+       command == "pqphone recent transport single") {
+        // Changing the GetArray transport must never affect call-control methods.
+        if(mqbRecent.scanning) {
+          mqbRecent.scanning=false;
+          mqbRecent.pending=false;
+          mqbRecent.scanComplete=false;
+          mqbRecentTransfer.active=false;
+        }
+        mqbRecent.segmentedGetArray=(command=="pqphone recent transport segmented");
+        Serial.printf("[MQB RECENT TRANSPORT] mode=%s; read-only GetArray only; run pqphone recent refresh\n",
+            mqbRecent.segmentedGetArray?"segmented":"single");
+        return;
+    }
+    if(command == "pqphone recent transport status") {
+        Serial.printf("[MQB RECENT TRANSPORT] mode=%s GetArray CAN=%08lX\n",
+            mqbRecent.segmentedGetArray?"segmented":"single",
+            (unsigned long)(mqbRecent.historyAsgChannel?0x17332801UL:0x17332800UL));
+        return;
+    }
+    if(command == "pqphone recent channel status") {
+        Serial.printf("[MQB RECENT CHANNEL] GetArray=%08lX historyRx 10=%lu 11=%lu (other requests unchanged)\n",
+             (unsigned long)(mqbRecent.historyAsgChannel ? 0x17332801UL : 0x17332800UL),
+             (unsigned long)mqbRecent.rxHistoryOn10,
+             (unsigned long)mqbRecent.rxHistoryOn11);
+        return;
+    }
+    if(command == "pqphone recent mobile probe") {
+        mqbRecentRequestMobileSupport();
+        return;
+    }
+    if(command == "pqphone recent mobile") {
+        mqbRecentPrintMobileSupport();
+        return;
+    }
+    if(command == "pqphone recent refresh") {
+        mqbRecent.demo=false;
+        mqbRecent.menu=true;
+        if(mqbRecent.listView) pqPhoneRecentSwitchFrame(2U);
+        mqbRecentBeginScan();return;
+    }
+    if(command == "pqphone recent clear") {
+        mqbRecentReset(true);
+        mqbPhoneCallMarkChanged();
+        Serial.println(F("[MQB RECENT] local cache cleared"));return;
+    }
+      if(command=="pqphone recent view list" || command=="pqphone recent view compact") {
+        const bool list=(command=="pqphone recent view list");
+        if(mqbRecent.listView!=list) {
+          mqbRecent.listView=list;
+          if(mqbRecent.menu) pqPhoneRecentSwitchFrame(list?2U:1U);
+          mqbPhoneCallMarkChanged();
+        }
+        Serial.printf("[MQB RECENT] view=%s\n",mqbRecent.listView?"full-list-frame2":"compact-frame1");
+        return;
+      }
+      if(command=="pqphone recent probe") {
+        // BAP GET uses opcode 1; opcode 0 is Reset and must not be used here.
+        const uint8_t config[]={0x1A,0x02};
+        bool a=sendRawCan(0x17332800UL,true,sizeof(config),config);
+        bool b=mqbRecentRequestFunctionList();
+        Serial.printf("[MQB RECENT] Phone BAP_Config Get=%u FunctionList Get=%u; use pqphone recent mobile probe after FunctionList completes\n",
+           (unsigned)a,(unsigned)b);
+        return;
+      }
+    if(command == "pqphone recent functions") {
+        if(!mqbRecent.functionListValid)
+          Serial.println(F("[MQB RECENT FUNC] no FunctionList received; use pqphone recent probe"));
+        else Serial.printf("[MQB RECENT FUNC] 2E=%u 2F=%u 30=%u 31=%u lastRxMs=%lu\n",
+           (unsigned)mqbRecentFunctionSupported(0x2EU),
+           (unsigned)mqbRecentFunctionSupported(0x2FU),
+           (unsigned)mqbRecentFunctionSupported(0x30U),
+           (unsigned)mqbRecentFunctionSupported(0x31U),
+           (unsigned long)mqbRecent.functionListLastRxMs);
+        return;
+    }
+    if(command == "pqphone recent trace on" || command == "pqphone recent trace off") {
+        mqbRecent.trace=(command == "pqphone recent trace on");
+        Serial.printf("[MQB RECENT] trace %s\n",mqbRecent.trace?"ON":"OFF");return;
+    }
+    if(command == "pqphone recent demo") {
+        mqbRecentReset(true);mqbRecent.demo=true;mqbRecent.menu=true;
+        if(mqbRecent.listView) pqPhoneRecentSwitchFrame(2U);
+        mqbRecent.count=3;mqbRecent.scanComplete=true;
+        const char *names[3]={"Example A","Example B","Example C"};
+        for(uint8_t i=0;i<3U;i++) {
+           strncpy(mqbRecent.entries[i].name,names[i],sizeof(mqbRecent.entries[i].name)-1U);
+           mqbRecent.entries[i].valid=true;
+        }
+        mqbPhoneCallMarkChanged();
+        Serial.println(F("[MQB RECENT] safe display demo enabled; OK never dials demo items"));return;
+    }
+    if(command == "pqphone recent list") {
+        for(uint8_t i=0;i<mqbRecent.count;i++) {
+           const MqbRecentCall &entry=mqbRecent.entries[i];
+           Serial.printf("[MQB RECENT] %u src=%s date=%02u-%02u-%02u %02u:%02u name='%s' number=%s\n",
+               (unsigned)(i+1U),mqbRecentGroupName(entry.source),
+               (unsigned)entry.day,(unsigned)entry.month,(unsigned)entry.year,
+               (unsigned)entry.hour,(unsigned)entry.minute,entry.name,
+               entry.number[0]?"available":"missing");
+        }
+        return;
+    }
     if(command == "pqphone page refresh") {
+        if(pqPhoneOemUiV2Enabled) {
+            if(pqPhoneOemKeepaliveEnabled) pqPhoneOemUiQueueFrame(7);
+            Serial.println(F("[PQ PHONE OEM UI] frame 7 refresh requested"));
+            return;
+        }
         if(pqPhoneOemKeepaliveEnabled && pqPhoneUiFixEnabled) {
             pqPhonePageRequested=true;
             Serial.println(F("[PQ PHONE UI] page 1 display refresh queued"));
@@ -6385,6 +9733,7 @@ void processCommand(String command)
         return;
     }
     if(command == "pqphone oem on") {
+        resetPqPhoneLegacyIconStartup();
         pqPhoneOemAutoEnabled=true;
         pqPhoneSessionEnabled=false;
         pqMusicFunctionReplayEnabled=true;
@@ -7775,6 +11124,15 @@ void printHelp()
     Serial.println(F("bctrip <km>  (store only; TX disabled until 0x27 mapping is confirmed)"));
     Serial.println(F("monitor all/rx/tx/diag/off"));
     Serial.println(F("pqradio on/off/replay/status | pqmedia on/off/status | pqtx on/off (all ON at startup)"));
+    Serial.println(F("pqphone ui oem/legacy/status/diag/refresh | pqphone bticon on/off"));
+    Serial.println(F("pqphone legacyicons on/off/auto on/auto off/status | pqphone page refresh"));
+    Serial.println(F("pqphone mqblive on/off/status/reset | pqphone mqblive names on/off | pqphone mqblive trace on/off"));
+    Serial.println(F("pqphone calls on/off/status/trace on/trace off | pqphone calls demo incoming/outgoing/active/hold/end/off"));
+    Serial.println(F("pqphone recent demo/refresh/status/list/probe/functions/mobile/mobile probe/clear/on/off/trace on/off/view list/view compact/channel 00/channel 01/channel status/transport segmented/transport single/transport status"));
+    Serial.println(F("pqphone calls accept on/off/status/now/focus strict/focus relaxed (requires real incoming call)"));
+    Serial.println(F("pqphone calls hangup on/off/status/now/focus strict/focus relaxed (requires real active, held or dialing call)"));
+    Serial.println(F("pqphone icons status | pqphone battery 0..4 | pqphone signal 0..5"));
+    Serial.println(F("pqphone oem on/off/status | pqphone trace on/off/status"));
     Serial.println(F("pqbapreply on/off/status | pqbap on/off/status (BAP reply experiment)"));
     Serial.println(F("pqbap on/off/status | pqtemp on/off/status"));
     Serial.println(F("autodiag on/off/status (compact diagnostics default ON)"));
